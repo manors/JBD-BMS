@@ -48,14 +48,13 @@ PROTECT_STAT_NAMES = [
 ]
 
 # Legacy single-register parameter map (for firmware without 0xF2/0xF3)
-# Format: (reg_addr, label, value_type)
 # value_type: "cap" (10mAh->Ah), "pack_v" (10mV->V), "mv" (mV), "temp" (0.1K->C),
 #             "chg_i" (10mA->A), "dsg_i" (signed 10mA->A), "raw" (unsigned int), "hex" (hex)
 SINGLE_PARAM_REGS = [
     (0x10, "Nominal capacity (Ah)", "cap"),
     (0x11, "Cycle capacity (Ah)", "cap"),
-    (0x12, "Full voltage (mV)", "mv"),
-    (0x13, "End voltage (mV)", "mv"),
+    (0x12, "Cell full voltage (mV)", "mv"),
+    (0x13, "Cell empty voltage (mV)", "mv"),
     (0x14, "Self-discharge rate (0.1%)", "raw"),
     (0x18, "Chg OT protect (C)", "temp"),
     (0x19, "Chg OT release (C)", "temp"),
@@ -252,6 +251,17 @@ def parse_protect_stats(data: bytes) -> Dict[str, int]:
     return stats
 
 
+def show_protect_stats(ser: serial.Serial) -> None:
+    res_aa = send_and_recv(ser, make_cmd(0xA5, 0xAA), timeout=1.0)
+    if res_aa and res_aa[1] == 0x00:
+        stats = parse_protect_stats(res_aa[2])
+        print("\n========== Protection Statistics (0xAA) ==========")
+        for k, v in stats.items():
+            print(f"{k:<28}: {v}")
+    else:
+        print("0xAA protection statistics timed out or not supported.")
+
+
 def show_all_status(ser: serial.Serial) -> None:
     res03 = send_and_recv(ser, make_cmd(0xA5, 0x03), timeout=1.0)
     if not res03 or res03[1] != 0x00:
@@ -294,16 +304,6 @@ def show_all_status(ser: serial.Serial) -> None:
         print("Cell Volt : " + " | ".join(f"C{i+1}: {v:.3f}V" for i, v in enumerate(cells)))
         print(f"Max Delta : {diff_mv:.0f} mV")
 
-    # 0xAA Protection statistics
-    res_aa = send_and_recv(ser, make_cmd(0xA5, 0xAA), timeout=1.0)
-    if res_aa and res_aa[1] == 0x00:
-        stats = parse_protect_stats(res_aa[2])
-        print("\n========== Protection Statistics (0xAA) ==========")
-        for k, v in stats.items():
-            print(f"{k:<28}: {v}")
-    else:
-        print("\n[Info] 0xAA protection statistics timed out or not supported.")
-
     # 0xF6 Cell internal resistance
     res_f6 = send_and_recv(ser, make_cmd(0xA5, 0xF6), timeout=1.0)
     if res_f6 and res_f6[1] == 0x00 and res_f6[2]:
@@ -323,6 +323,7 @@ def main():
     parser.add_argument("--set-cap", type=float, help="Set nominal capacity in Ah (register 0x10)")
     parser.add_argument("--set-cycle-cap", type=float, help="Set cycle capacity in Ah (register 0x11)")
     parser.add_argument("--read-params", action="store_true", help="Read protection/config parameters via single registers")
+    parser.add_argument("--read-stats", action="store_true", help="Read protection statistics (0xAA)")
     parser.add_argument("--read-sn", action="store_true", help="Read SN code (0xA2)")
     parser.add_argument("--write-sn", type=str, help="Write SN code (0xA2, max 31 ASCII chars)")
     parser.add_argument("--mos", choices=["on", "off", "chg-off", "dsg-off"], help="Control CHG/DSG MOS (0xE1)")
@@ -355,6 +356,10 @@ def main():
         if args.read_params:
             did_action = True
             read_single_params(ser)
+
+        if args.read_stats:
+            did_action = True
+            show_protect_stats(ser)
 
         if args.read_sn:
             did_action = True
