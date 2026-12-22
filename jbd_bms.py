@@ -47,29 +47,40 @@ PROTECT_STAT_NAMES = [
     "System reset count",
 ]
 
-# 0x0F Auto-report status flags
-REPORT_STATUS_FLAGS = {
-    0: "Low capacity alarm (5%/10%)",
-    1: "Normal protection report",
-    2: "NTC disconnected or shorted",
-    3: "Balance wire disconnected",
-    4: "Severe overcharge",
-    5: "Severe over-discharge",
-    6: "Invalid parameter state",
-    7: "MOS damaged",
-}
-
-
-def crc16_modbus(data: bytes) -> int:
-    crc = 0xFFFF
-    for b in data:
-        crc ^= b
-        for _ in range(8):
-            if crc & 0x0001:
-                crc = (crc >> 1) ^ 0xA001
-            else:
-                crc >>= 1
-    return crc & 0xFFFF
+# Legacy single-register parameter map (for firmware without 0xF2/0xF3)
+# Format: (reg_addr, label, value_type)
+# value_type: "cap" (10mAh->Ah), "pack_v" (10mV->V), "mv" (mV), "temp" (0.1K->C),
+#             "chg_i" (10mA->A), "dsg_i" (signed 10mA->A), "raw" (unsigned int), "hex" (hex)
+SINGLE_PARAM_REGS = [
+    (0x10, "Nominal capacity (Ah)", "cap"),
+    (0x11, "Cycle capacity (Ah)", "cap"),
+    (0x12, "Full voltage (mV)", "mv"),
+    (0x13, "End voltage (mV)", "mv"),
+    (0x14, "Self-discharge rate (0.1%)", "raw"),
+    (0x18, "Chg OT protect (C)", "temp"),
+    (0x19, "Chg OT release (C)", "temp"),
+    (0x1A, "Chg UT protect (C)", "temp"),
+    (0x1B, "Chg UT release (C)", "temp"),
+    (0x1C, "Dsg OT protect (C)", "temp"),
+    (0x1D, "Dsg OT release (C)", "temp"),
+    (0x1E, "Dsg UT protect (C)", "temp"),
+    (0x1F, "Dsg UT release (C)", "temp"),
+    (0x20, "Pack OV protect (V)", "pack_v"),
+    (0x21, "Pack OV release (V)", "pack_v"),
+    (0x22, "Pack UV protect (V)", "pack_v"),
+    (0x23, "Pack UV release (V)", "pack_v"),
+    (0x24, "Cell OV protect (mV)", "mv"),
+    (0x25, "Cell OV release (mV)", "mv"),
+    (0x26, "Cell UV protect (mV)", "mv"),
+    (0x27, "Cell UV release (mV)", "mv"),
+    (0x28, "Chg OC protect (A)", "chg_i"),
+    (0x29, "Dsg OC protect (A)", "dsg_i"),
+    (0x2A, "Balance start (mV)", "mv"),
+    (0x2B, "Balance delta (mV)", "mv"),
+    (0x2D, "Function config", "hex"),
+    (0x2E, "NTC config", "hex"),
+    (0x2F, "Cell count", "raw"),
+]
 
 
 def make_cmd(rw: int, reg: int, data: bytes = b"") -> bytes:
@@ -80,7 +91,7 @@ def make_cmd(rw: int, reg: int, data: bytes = b"") -> bytes:
 
 
 def send_and_recv(
-    ser: serial.Serial, cmd: bytes, timeout: float = 1.0
+    ser: serial.Serial, cmd: bytes, timeout: float = 0.6
 ) -> Optional[Tuple[int, int, bytes]]:
     """Returns (cmd_id, status, payload) or None on timeout."""
     ser.reset_input_buffer()
@@ -127,6 +138,46 @@ def exit_factory(ser: serial.Serial, save: bool = False) -> bool:
     data = b"\x28\x28" if save else b"\x00\x00"
     res = send_and_recv(ser, make_cmd(0x5A, 0x01, data))
     return bool(res and res[1] == 0x00)
+
+
+def format_reg_value(raw_bytes: bytes, value_type: str) -> str:
+    if len(raw_bytes) < 2:
+        return raw_bytes.hex(" ").upper()
+    u16 = struct.unpack(">H", raw_bytes[:2])[0]
+    s16 = struct.unpack(">h", raw_bytes[:2])[0]
+    if value_type == "cap":
+        return f"{u16 / 100.0:.2f}"
+    if value_type == "pack_v":
+        return f"{u16 / 100.0:.2f}"
+    if value_type == "mv":
+        return f"{u16}"
+    if value_type == "temp":
+        return f"{(u16 - 2731) / 10.0:.1f}"
+    if value_type == "chg_i":
+        return f"{u16 / 100.0:.2f}"
+    if value_type == "dsg_i":
+        return f"{abs(s16) / 100.0:.2f}"
+    if value_type == "hex":
+        return f"0x{u16:04X}"
+    return f"{u16}"
+
+
+def read_single_params(ser: serial.Serial) -> None:
+    if not enter_factory(ser):
+        print("Failed to enter factory mode.")
+        return
+    try:
+        print("\n========== JBD BMS Parameters (Single Registers) ==========")
+        for reg, label, vtype in SINGLE_PARAM_REGS:
+            res = send_and_recv(ser, make_cmd(0xA5, reg), timeout=0.4)
+            if res and res[1] == 0x00 and res[2]:
+                val_str = format_reg_value(res[2], vtype)
+                print(f"0x{reg:02X}  {label:<28}: {val_str}")
+            else:
+                status_str = f"ERR 0x{res[1]:02X}" if res else "NO RESPONSE"
+                print(f"0x{reg:02X}  {label:<28}: [{status_str}]")
+    finally:
+        exit_factory(ser, save=False)
 
 
 def parse_basic_info(data: bytes) -> Dict:
@@ -201,53 +252,14 @@ def parse_protect_stats(data: bytes) -> Dict[str, int]:
     return stats
 
 
-def parse_f2_params(data: bytes) -> Dict:
-    if len(data) < 51:
-        return {}
-    return {
-        "Cell OV protect (mV)": struct.unpack(">H", data[0:2])[0],
-        "Cell OV release (mV)": struct.unpack(">H", data[2:4])[0],
-        "Cell UV protect (mV)": struct.unpack(">H", data[4:6])[0],
-        "Cell UV release (mV)": struct.unpack(">H", data[6:8])[0],
-        "Pack OV protect (V)": struct.unpack(">H", data[8:10])[0] / 100.0,
-        "Pack OV release (V)": struct.unpack(">H", data[10:12])[0] / 100.0,
-        "Pack UV protect (V)": struct.unpack(">H", data[12:14])[0] / 100.0,
-        "Pack UV release (V)": struct.unpack(">H", data[14:16])[0] / 100.0,
-        "Chg OT protect (C)": round((struct.unpack(">H", data[20:22])[0] - 2731) / 10.0, 1),
-        "Chg UT protect (C)": round((struct.unpack(">H", data[24:26])[0] - 2731) / 10.0, 1),
-        "Dsg OT protect (C)": round((struct.unpack(">H", data[28:30])[0] - 2731) / 10.0, 1),
-        "Dsg UT protect (C)": round((struct.unpack(">H", data[32:34])[0] - 2731) / 10.0, 1),
-        "Chg OC protect (A)": struct.unpack(">H", data[40:42])[0] / 100.0,
-        "Dsg OC protect (A)": abs(struct.unpack(">h", data[44:46])[0]) / 100.0,
-    }
-
-
-def parse_f3_params(data: bytes) -> Dict:
-    if len(data) < 50:
-        return {}
-    return {
-        "Function config": f"0x{struct.unpack('>H', data[0:2])[0]:04X}",
-        "NTC config": f"0x{struct.unpack('>H', data[2:4])[0]:04X}",
-        "Cell count": struct.unpack(">H", data[4:6])[0],
-        "Shunt resistor (mOhm)": struct.unpack(">H", data[6:8])[0] / 10.0,
-        "Balance start (mV)": struct.unpack(">H", data[8:10])[0],
-        "Balance delta (mV)": struct.unpack(">H", data[10:12])[0],
-        "Nominal capacity (Ah)": struct.unpack(">H", data[20:22])[0] / 100.0,
-        "Cycle capacity (Ah)": struct.unpack(">H", data[22:24])[0] / 100.0,
-        "Cell full voltage (mV)": struct.unpack(">H", data[24:26])[0],
-        "Cell empty voltage (mV)": struct.unpack(">H", data[26:28])[0],
-        "Self-discharge rate (%)": struct.unpack(">H", data[28:30])[0] / 10.0,
-    }
-
-
 def show_all_status(ser: serial.Serial) -> None:
-    res03 = send_and_recv(ser, make_cmd(0xA5, 0x03))
+    res03 = send_and_recv(ser, make_cmd(0xA5, 0x03), timeout=1.0)
     if not res03 or res03[1] != 0x00:
         print("Failed to read basic info (0x03) or timed out.")
         return
     info = parse_basic_info(res03[2])
 
-    res04 = send_and_recv(ser, make_cmd(0xA5, 0x04))
+    res04 = send_and_recv(ser, make_cmd(0xA5, 0x04), timeout=1.0)
     cells = (
         [
             struct.unpack(">H", res04[2][i : i + 2])[0] / 1000.0
@@ -257,7 +269,7 @@ def show_all_status(ser: serial.Serial) -> None:
         else []
     )
 
-    res05 = send_and_recv(ser, make_cmd(0xA5, 0x05))
+    res05 = send_and_recv(ser, make_cmd(0xA5, 0x05), timeout=1.0)
     hw_ver = (
         res05[2].decode("ascii", errors="replace").strip("\x00 ")
         if res05 and res05[1] == 0x00
@@ -283,7 +295,7 @@ def show_all_status(ser: serial.Serial) -> None:
         print(f"Max Delta : {diff_mv:.0f} mV")
 
     # 0xAA Protection statistics
-    res_aa = send_and_recv(ser, make_cmd(0xA5, 0xAA))
+    res_aa = send_and_recv(ser, make_cmd(0xA5, 0xAA), timeout=1.0)
     if res_aa and res_aa[1] == 0x00:
         stats = parse_protect_stats(res_aa[2])
         print("\n========== Protection Statistics (0xAA) ==========")
@@ -293,7 +305,7 @@ def show_all_status(ser: serial.Serial) -> None:
         print("\n[Info] 0xAA protection statistics timed out or not supported.")
 
     # 0xF6 Cell internal resistance
-    res_f6 = send_and_recv(ser, make_cmd(0xA5, 0xF6))
+    res_f6 = send_and_recv(ser, make_cmd(0xA5, 0xF6), timeout=1.0)
     if res_f6 and res_f6[1] == 0x00 and res_f6[2]:
         res_vals = [
             struct.unpack(">h", res_f6[2][i : i + 2])[0] / 10.0
@@ -308,12 +320,9 @@ def main():
     parser.add_argument("-p", "--port", default=DEFAULT_PORT, help=f"Serial port (default: {DEFAULT_PORT})")
     parser.add_argument("-b", "--baud", type=int, default=DEFAULT_BAUD, help=f"Baud rate (default: {DEFAULT_BAUD})")
 
-    # Capacity settings
     parser.add_argument("--set-cap", type=float, help="Set nominal capacity in Ah (register 0x10)")
     parser.add_argument("--set-cycle-cap", type=float, help="Set cycle capacity in Ah (register 0x11)")
-
-    # Other commands
-    parser.add_argument("--read-params", action="store_true", help="Read F2/F3 protection and config parameters")
+    parser.add_argument("--read-params", action="store_true", help="Read protection/config parameters via single registers")
     parser.add_argument("--read-sn", action="store_true", help="Read SN code (0xA2)")
     parser.add_argument("--write-sn", type=str, help="Write SN code (0xA2, max 31 ASCII chars)")
     parser.add_argument("--mos", choices=["on", "off", "chg-off", "dsg-off"], help="Control CHG/DSG MOS (0xE1)")
@@ -345,22 +354,7 @@ def main():
 
         if args.read_params:
             did_action = True
-            if not enter_factory(ser):
-                print("Failed to enter factory mode.")
-                sys.exit(1)
-            try:
-                r2 = send_and_recv(ser, make_cmd(0xA5, 0xF2))
-                if r2 and r2[1] == 0x00:
-                    print("\n========== F2 Protection Parameters ==========")
-                    for k, v in parse_f2_params(r2[2]).items():
-                        print(f"{k:<24}: {v}")
-                r3 = send_and_recv(ser, make_cmd(0xA5, 0xF3))
-                if r3 and r3[1] == 0x00:
-                    print("\n========== F3 Function & Capacity Parameters ==========")
-                    for k, v in parse_f3_params(r3[2]).items():
-                        print(f"{k:<24}: {v}")
-            finally:
-                exit_factory(ser, save=False)
+            read_single_params(ser)
 
         if args.read_sn:
             did_action = True
