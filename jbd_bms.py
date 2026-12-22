@@ -783,6 +783,30 @@ def show_all_status(ser: serial.Serial, wakeup: bool = False, callback_id: bytes
         print(" | ".join(f"C{i+1}: {r:.1f}mOhm" for i, r in enumerate(res_vals)))
 
 
+def show_sn(ser: serial.Serial, wakeup: bool = False, callback_id: bytes = b"") -> None:
+    if not enter_factory(ser, wakeup=wakeup, callback_id=callback_id):
+        print("Failed to enter factory mode.")
+        return
+    try:
+        r = send_and_recv(ser, make_cmd(0xA5, 0xA2, callback_id=callback_id), callback_id=callback_id)
+        if r and r[1] == 0x00 and r[2]:
+            sn_len = r[2][0]
+            sn_str = r[2][1 : 1 + sn_len].decode("ascii", errors="replace")
+            print(f"\nSN (0xA2) : {sn_str if sn_str else '(empty)'}")
+        else:
+            print(f"\nRead SN (0xA2) -> {format_status(r)}")
+    finally:
+        exit_factory(ser, save=False, callback_id=callback_id)
+
+
+def read_all_info(ser: serial.Serial, wakeup: bool = False, callback_id: bytes = b"") -> None:
+    """Read basic status, protection stats, single-register parameters, and SN."""
+    show_all_status(ser, wakeup=wakeup, callback_id=callback_id)
+    show_protect_stats(ser, wakeup=False, callback_id=callback_id)
+    read_single_params(ser, wakeup=False, callback_id=callback_id)
+    show_sn(ser, wakeup=False, callback_id=callback_id)
+
+
 def main():
     parser = argparse.ArgumentParser(description="JBD BMS V19 Protocol CLI Tool")
     parser.add_argument("-p", "--port", default=DEFAULT_PORT, help=f"Serial port (default: {DEFAULT_PORT})")
@@ -791,6 +815,7 @@ def main():
     parser.add_argument("--callback-id", type=str, help="Optional 4-byte hex callbackID (e.g. 11223344)")
 
     # Basic & status reads
+    parser.add_argument("-a", "--read-all", action="store_true", help="Read all info (basic status, stats, params, SN)")
     parser.add_argument("--read-gprs", action="store_true", help="Read GPRS comprehensive info (0x0F)")
     parser.add_argument("--read-stats", action="store_true", help="Read protection statistics (0xAA)")
     parser.add_argument("--read-res", action="store_true", help="Read cell internal resistance (0xF6)")
@@ -888,6 +913,10 @@ def main():
                 saved = bool(r and r[1] == 0x00)
             finally:
                 print(f"Exit factory (save={saved}) ->", "OK" if exit_factory(ser, save=saved, callback_id=cb_id) else "FAIL")
+
+        if args.read_all:
+            did_action = True
+            read_all_info(ser, wakeup=wk, callback_id=cb_id)
 
         if args.read_params:
             did_action = True
