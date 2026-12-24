@@ -25,6 +25,14 @@ Reverse-engineering the official Xiaoxiang/JBDBMS apps (`xiaoxiang.apk`, `JBDBMS
 
 ### Quick Start
 
+**One-line install (Linux / macOS):**
+```bash
+curl -fsSL https://raw.githubusercontent.com/manors/JBD-BMS/main/install.sh | bash
+# Then run from anywhere:
+jbd-bms -a
+```
+
+**Manual install:**
 ```bash
 # Auto-install dependencies (cross-platform)
 python3 install_deps.py
@@ -72,8 +80,16 @@ python3 jbd_bms.py --uart -p /dev/ttyACM0 -a
 
 **体系问题**：设置一级密码后会自动绑定 `AppKey`，用户无法在不借助工厂后门 `151683` 的情况下清除密码，而工厂后门又固定不可改——整套密码几乎没有真正的安全性，反而容易造成锁死麻烦。因此本工具默认启用 `--appkey 000000` 与 `--second-password 151683` 自动提权兜底，并允许直接 `--clear-password` 强行清密（无需验证原密码）。
 
-### 常用命令示例
+### 快速开始
 
+**一行命令在线安装（Linux / macOS）：**
+```bash
+curl -fsSL https://raw.githubusercontent.com/manors/JBD-BMS/main/install.sh | bash
+# 安装后可直接运行：
+jbd-bms -a
+```
+
+**手动安装：**
 ```bash
 # 一键自动安装依赖（跨平台）
 python3 install_deps.py
