@@ -115,3 +115,9 @@ python3 jbd_bms.py --clear-password
 # 备用 UART TTL 串口模式
 python3 jbd_bms.py --uart -p /dev/ttyACM0 -a
 ```
+
+---
+
+## License
+
+This project is licensed under the [MIT License](LICENSE). / 本项目采用 [MIT License](LICENSE) 开源协议。
