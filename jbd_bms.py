@@ -18,6 +18,8 @@ except ImportError:
     serial = None  # type: ignore
 
 DEFAULT_ADAPTER = "hci0"
+DEFAULT_APPKEY = "000000"
+DEFAULT_SECOND_PASSWORD = "151683"
 BLE_SVC_UUID = "0000ff00-0000-1000-8000-00805f9b34fb"
 BLE_RX_UUID = "0000ff01-0000-1000-8000-00805f9b34fb"
 BLE_TX_UUID = "0000ff02-0000-1000-8000-00805f9b34fb"
@@ -378,15 +380,20 @@ class BleakBleTransport:
         adapter: str = DEFAULT_ADAPTER,
         scan_timeout: float = 5.0,
         connect_retries: int = 10,
+        appkey: str = DEFAULT_APPKEY,
         password: Optional[str] = None,
-        second_password: Optional[str] = None,
+        second_password: str = DEFAULT_SECOND_PASSWORD,
+        force_second_auth: bool = False,
     ):
         self.mac = mac.upper() if mac else None
         self.adapter = adapter
         self.scan_timeout = scan_timeout
         self.connect_retries = connect_retries  # 0 = infinite retries
+        self.appkey = appkey
         self.password = password
         self.second_password = second_password
+        self.force_second_auth = force_second_auth
+        self.password_protected = False
         self.BleakClient, self.BleakScanner = _get_bleak()
         self.loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self.loop)
@@ -471,25 +478,50 @@ class BleakBleTransport:
         return bytes([((m ^ p) + rnd) & 0xFF for m, p in zip(mac_bytes, psw_bytes)])
     
     async def _authenticate_async(self, client: Any) -> None:
-        if self.password:
-            payload = await self._ffaa_exchange_async(client, 0x15, self.password.encode("ascii"), timeout=2.0)
+        if self.appkey:
+            payload = await self._ffaa_exchange_async(client, 0x15, self.appkey.encode("ascii"), timeout=2.0)
             if payload is None:
-                raise TimeoutError("BLE password auth timed out")
+                print("BLE AppKey (0x15) timed out (legacy module without 0x15), continuing...", file=sys.stderr)
+                return
+            status = payload[-1] if payload else 0xFF
+            if status == 0x02:
+                self.password_protected = False
+                print("BLE AppKey (0x15): no password set on module (0x02), full access granted.", file=sys.stderr)
+                return
+            if status != 0x00:
+                raise PermissionError(f"BLE AppKey rejected by BMS (status=0x{status:02X}); override with --appkey")
+            self.password_protected = True
+            print("BLE AppKey (0x15): accepted (0x00), password protection active.", file=sys.stderr)
+            await asyncio.sleep(0.3)
+
+        if self.password and not self.force_second_auth:
+            rr = await self._ffaa_exchange_async(client, 0x17, b"", timeout=2.0)
+            if rr is None or not rr:
+                raise TimeoutError("BLE getRandom (0x17) timed out")
+            enc = self._encode_mac_psw(rr[0], self.password)
+            payload = await self._ffaa_exchange_async(client, 0x18, enc, timeout=2.0)
+            if payload is None:
+                raise TimeoutError("BLE first-level password auth (0x18) timed out")
             if not payload or payload[-1] != 0x00:
                 status = payload[-1] if payload else 0xFF
-                raise PermissionError(f"BLE password rejected by BMS (status=0x{status:02X})")
-            await asyncio.sleep(0.4)
-        
-        if self.second_password:
-            payload = await self._ffaa_exchange_async(client, 0x17, b"", timeout=2.0)
-            if payload is not None:
-                enc = self._encode_mac_psw(payload[0], self.second_password)
-                payload = await self._ffaa_exchange_async(client, 0x18, enc, timeout=2.0)
-                if payload is None:
-                    raise TimeoutError("BLE password auth timed out")
-                if not payload or payload[-1] != 0x00:
-                    status = payload[-1] if payload else 0xFF
-                    raise PermissionError(f"BLE password rejected by BMS (status=0x{status:02X})")
+                raise PermissionError(f"BLE first-level password rejected by BMS (status=0x{status:02X})")
+            await asyncio.sleep(0.3)
+        elif self.second_password and (self.password_protected or not self.appkey):
+            if self.force_second_auth:
+                print("Authenticating with --second-password (0x1B) for privileged operation...", file=sys.stderr)
+            else:
+                print("No --password provided; authenticating with --second-password (0x1B)...", file=sys.stderr)
+            rr = await self._ffaa_exchange_async(client, 0x17, b"", timeout=2.0)
+            if rr is None or not rr:
+                raise TimeoutError("BLE getRandom (0x17) timed out")
+            enc = self._encode_mac_psw(rr[0], self.second_password)
+            payload = await self._ffaa_exchange_async(client, 0x1B, enc, timeout=2.0)
+            if payload is None:
+                raise TimeoutError("BLE secondary password auth (0x1B) timed out")
+            if not payload or payload[-1] != 0x00:
+                status = payload[-1] if payload else 0xFF
+                raise PermissionError(f"BLE secondary password rejected by BMS (status=0x{status:02X})")
+            await asyncio.sleep(0.3)
 
     async def _connect_async(self) -> None:
         kw = {"adapter": self.adapter} if sys.platform.startswith("linux") else {}
@@ -630,6 +662,16 @@ class BleakBleTransport:
         self, cmd: bytes, timeout: float = 1.0, wakeup: bool = False, callback_id: bytes = b"", retries: int = 3
     ) -> Optional[Tuple[int, int, bytes]]:
         return self.loop.run_until_complete(self._exchange_async(cmd, timeout, wakeup, callback_id, retries=retries))
+
+    def send_ffaa(self, cmd_id: int, data: bytes = b"", timeout: float = 2.0) -> Optional[bytes]:
+        """Send an FF AA BLE module command and return its payload, or None on timeout."""
+        async def _run() -> Optional[bytes]:
+            if self.client is None or not self.client.is_connected:
+                await self._close_async()
+                await self._connect_async()
+            return await self._ffaa_exchange_async(self.client, cmd_id, data, timeout=timeout)
+
+        return self.loop.run_until_complete(_run())
 
     def get_rssi(self) -> Optional[int]:
         """Return live LE link RSSI on Linux (via btmgmt) when connected, else last scanned RSSI."""
@@ -1045,8 +1087,11 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="JBD BMS V19 Protocol CLI Tool (Default: BLE via bleak, Fallback: UART)")
     p.add_argument("-m", "--mac", default=None, help="BLE MAC address (auto-scans first matching BMS if omitted)")
     p.add_argument("--adapter", default=DEFAULT_ADAPTER, help=f"Bluetooth adapter on Linux (default: {DEFAULT_ADAPTER})")
-    p.add_argument("--ble-password", type=str, default=None, help="BLE password for locked BMS (e.g. 000000 or 123456)")
-    p.add_argument("--ble-second-password", type=str, default=None, help="BLE secondary management password”， (0x18)")
+    p.add_argument("--appkey", type=str, default=DEFAULT_APPKEY, help=f"BLE AppKey (0x15, default: {DEFAULT_APPKEY}, '' to skip)")
+    p.add_argument("--password", type=str, default=None, help="BLE first-level user password (0x18)")
+    p.add_argument("--second-password", type=str, default=DEFAULT_SECOND_PASSWORD, help=f"BLE secondary password (0x1B, default: {DEFAULT_SECOND_PASSWORD}, '' to disable)")
+    p.add_argument("--set-password", type=str, metavar="PW", help="Set/change 6-digit BLE first-level password (0x16)")
+    p.add_argument("--clear-password", action="store_true", help="Force-clear BLE first-level password via 0x1B + 0x23")
     p.add_argument("--retries", type=int, default=10, help="BLE connect retry limit (0 = infinite; -w always retries infinitely)")
     p.add_argument("--scan", action="store_true", help="Scan for BLE JBD BMS devices and exit")
     p.add_argument("--uart", action="store_true", help="Use UART serial mode instead of BLE")
@@ -1113,6 +1158,9 @@ def main() -> None:
         sys.exit(1)
 
     connect_retries = 0 if args.watch is not None else args.retries
+    if args.clear_password:
+        print("Warning: Force-clearing BLE first-level password via 0x1B + 0x23 (no old password required).", file=sys.stderr)
+
     transport = (
         SerialTransport(args.port or DEFAULT_PORT, args.baud)
         if (args.uart or args.port is not None)
@@ -1120,8 +1168,10 @@ def main() -> None:
             args.mac,
             adapter=args.adapter,
             connect_retries=connect_retries,
-            password=args.ble_password,
-            second_password=args.ble_second_password,
+            appkey=args.appkey,
+            password=args.password,
+            second_password=args.second_password,
+            force_second_auth=bool(args.clear_password),
         )
     )
 
@@ -1133,6 +1183,27 @@ def main() -> None:
             if args.watch is not None:
                 watch_status(conn, args.watch, use_gprs=args.read_gprs, wakeup=wk, callback_id=cb_id)
                 return
+
+            if args.set_password is not None:
+                did_action = True
+                if not isinstance(conn, BleakBleTransport):
+                    print("Error: --set-password requires BLE mode.")
+                    sys.exit(1)
+                if len(args.set_password) != 6:
+                    print("Error: --set-password must be exactly 6 characters.")
+                    sys.exit(1)
+                res = conn.send_ffaa(0x16, args.set_password.encode("ascii"))
+                ok = res is not None and len(res) >= 1 and res[-1] == 0x00
+                print(f"Set BLE first-level password (0x16) -> {'OK' if ok else ('FAIL' if res is not None else 'NO RESPONSE')}")
+
+            if args.clear_password:
+                did_action = True
+                if not isinstance(conn, BleakBleTransport):
+                    print("Error: --clear-password requires BLE mode.")
+                    sys.exit(1)
+                res = conn.send_ffaa(0x23, b"\x01")
+                ok = res is not None and (len(res) == 0 or res[-1] == 0x00)
+                print(f"Clear BLE first-level password (0x23) -> {'OK' if ok else ('FAIL' if res is not None else 'NO RESPONSE')}")
 
             if args.set_cap is not None or args.set_cycle_cap is not None:
                 did_action = True
