@@ -1,12 +1,26 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 import argparse
+import asyncio
+import io
+import re
+import shutil
 import struct
+import subprocess
 import sys
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from contextlib import contextmanager, redirect_stdout
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
-import serial
+try:
+    import serial
+except ImportError:
+    serial = None  # type: ignore
+
+DEFAULT_ADAPTER = "hci0"
+BLE_SVC_UUID = "0000ff00-0000-1000-8000-00805f9b34fb"
+BLE_RX_UUID = "0000ff01-0000-1000-8000-00805f9b34fb"
+BLE_TX_UUID = "0000ff02-0000-1000-8000-00805f9b34fb"
 
 DEFAULT_PORT = "/dev/ttyACM0"
 DEFAULT_BAUD = 9600
@@ -18,7 +32,6 @@ STATUS_CODES = {
     0x82: "Checksum error (0x82)",
 }
 
-# 0x03 / 0x0F Protection status flags (V19)
 PROTECTION_FLAGS = {
     0: "Cell overvoltage",
     1: "Cell undervoltage",
@@ -38,7 +51,6 @@ PROTECTION_FLAGS = {
     15: "FET over-temperature",
 }
 
-# 0x0F GPRS report status flags (BYTE4)
 GPRS_STATUS_FLAGS = {
     0: "Low capacity alarm (5%/10%)",
     1: "Normal protection report",
@@ -70,7 +82,6 @@ MOS_TEST_STATES = {
     3: "Timeout (no load current)",
 }
 
-# 0xF3 Function config bits (BYTE0~1)
 FUNC_CONFIG_BITS = {
     0: "Weak switch",
     1: "Short-circuit load detect",
@@ -85,7 +96,6 @@ FUNC_CONFIG_BITS = {
     10: "Buzzer enable",
 }
 
-# 0xAA Protection statistics (12 items, 2 bytes big-endian each)
 PROTECT_STAT_NAMES = [
     "Short circuit count",
     "Charge overcurrent count",
@@ -101,10 +111,6 @@ PROTECT_STAT_NAMES = [
     "System reset count",
 ]
 
-# Legacy single-register parameter map (for firmware without 0xF2/0xF3)
-# value_type: "cap" (10mAh->Ah), "pack_v" (10mV->V), "mv" (mV), "temp" (0.1K->C),
-#             "chg_i" (10mA->A), "dsg_i" (signed 10mA->A), "raw" (unsigned int),
-#             "hex" (hex), "date" (packed Y/M/D), "delay_pair" (hi/lo byte seconds)
 SINGLE_PARAM_REGS = [
     (0x10, "Nominal capacity (Ah)", "cap"),
     (0x11, "Cycle capacity (Ah)", "cap"),
@@ -155,8 +161,6 @@ SINGLE_PARAM_REGS = [
     (0x3F, "Dsg OC delay/rel (s)", "delay_pair"),
 ]
 
-# 0xF2 Parameter Block (51 data bytes + 2 CRC16 bytes = 53 bytes)
-# Tuple: (key, offset, fmt, scale, unit, desc)
 F2_FIELDS = [
     ("cell_ov_prot", 0, ">H", 1, "mV", "Cell OV protect"),
     ("cell_ov_rel", 2, ">H", 1, "mV", "Cell OV release"),
@@ -193,7 +197,6 @@ F2_FIELDS = [
     ("scd_rel_time", 50, "B", 1, "s", "Short circuit release time"),
 ]
 
-# 0xF3 Parameter Block (50 data bytes + 2 CRC16 bytes = 52 bytes)
 F3_FIELDS = [
     ("func_cfg", 0, ">H", "hex", "", "Function config"),
     ("ntc_cfg", 2, ">H", "hex", "", "NTC config"),
@@ -237,23 +240,19 @@ OCD_THRESH_MV_RSNS1 = {
 
 
 def crc16_modbus(data: bytes) -> int:
-    """Modbus CRC-16 (poly 0xA001, init 0xFFFF) as specified in V19 section 7.11."""
+    """Modbus CRC-16 (poly 0xA001, init 0xFFFF) per V19 section 7.11."""
     crc = 0xFFFF
     for b in data:
         crc ^= b
         for _ in range(8):
-            if crc & 0x0001:
-                crc = (crc >> 1) ^ 0xA001
-            else:
-                crc >>= 1
+            crc = (crc >> 1) ^ 0xA001 if (crc & 0x0001) else (crc >> 1)
     return crc & 0xFFFF
 
 
 def format_status(res: Optional[Tuple[int, int, bytes]]) -> str:
     if res is None:
         return "NO RESPONSE (timeout)"
-    status = res[1]
-    return STATUS_CODES.get(status, f"ERR 0x{status:02X}")
+    return STATUS_CODES.get(res[1], f"ERR 0x{res[1]:02X}")
 
 
 def make_cmd(rw: int, reg: int, data: bytes = b"", callback_id: bytes = b"") -> bytes:
@@ -265,72 +264,425 @@ def make_cmd(rw: int, reg: int, data: bytes = b"", callback_id: bytes = b"") -> 
     return bytes([0xDD, rw]) + body + struct.pack(">H", chk) + bytes([0x77]) + callback_id
 
 
-def send_and_recv(
-    ser: serial.Serial,
-    cmd: bytes,
-    timeout: float = 0.6,
-    wakeup: bool = False,
-    callback_id: bytes = b"",
+def _extract_frame(
+    buf: bytearray, cb_len: int, callback_id: bytes
 ) -> Optional[Tuple[int, int, bytes]]:
-    """Send command and return (cmd_id, status, payload) or None on timeout."""
-    ser.reset_input_buffer()
-    if wakeup:
-        ser.write(b"\x00\x00\x00\x00")
-        time.sleep(0.1)
-    ser.write(cmd)
+    """Extract and validate one JBD frame from buf, or return None if incomplete."""
+    while buf and buf[0] != 0xDD:
+        buf.pop(0)
 
-    cb_len = len(callback_id)
-    deadline = time.time() + timeout
-    buf = bytearray()
-    while time.time() < deadline:
-        chunk = ser.read(ser.in_waiting or 1)
-        if not chunk:
-            continue
-        buf.extend(chunk)
+    while len(buf) >= 4:
+        data_len = buf[3]
+        frame_len = 4 + data_len + 2 + 1 + cb_len
+        if len(buf) < frame_len:
+            return None
 
-        while buf and buf[0] != 0xDD:
+        frame = bytes(buf[:frame_len])
+        stop_idx = 4 + data_len + 2
+        chk_recv = struct.unpack(">H", frame[4 + data_len : 4 + data_len + 2])[0]
+        chk_calc = (0x10000 - sum(frame[2 : 4 + data_len])) & 0xFFFF
+        valid = (
+            frame[stop_idx] == 0x77
+            and chk_recv == chk_calc
+            and (not cb_len or frame[stop_idx + 1 :] == callback_id)
+        )
+        if not valid:
             buf.pop(0)
+            while buf and buf[0] != 0xDD:
+                buf.pop(0)
+            continue
 
-        if len(buf) >= 4:
-            data_len = buf[3]
-            frame_len = 4 + data_len + 2 + 1 + cb_len
-            if len(buf) >= frame_len:
-                frame = bytes(buf[:frame_len])
-                stop_idx = 4 + data_len + 2
-                if frame[stop_idx] != 0x77:
-                    buf.pop(0)
-                    continue
-
-                cmd_id = frame[1]
-                status = frame[2]
-                payload = frame[4 : 4 + data_len]
-                chk_recv = struct.unpack(">H", frame[4 + data_len : 4 + data_len + 2])[0]
-                chk_calc = (0x10000 - sum(frame[2 : 4 + data_len])) & 0xFFFF
-                if chk_recv != chk_calc:
-                    buf.pop(0)
-                    continue
-                if cb_len and frame[stop_idx + 1 :] != callback_id:
-                    buf.pop(0)
-                    continue
-                return cmd_id, status, payload
+        del buf[:frame_len]
+        return frame[1], frame[2], frame[4 : 4 + data_len]
     return None
 
 
-def enter_factory(ser: serial.Serial, wakeup: bool = False, callback_id: bytes = b"") -> bool:
-    res = send_and_recv(
-        ser, make_cmd(0x5A, 0x00, b"\x56\x78", callback_id), wakeup=wakeup, callback_id=callback_id
-    )
+class SerialTransport:
+    """UART/RS485 serial transport using pyserial."""
+
+    def __init__(self, port: str, baud: int = DEFAULT_BAUD):
+        self.port = port
+        self.baud = baud
+        self.ser: Any = None
+
+    def __enter__(self) -> "SerialTransport":
+        if serial is None:
+            raise RuntimeError("pyserial is required for UART mode (pip install pyserial)")
+        self.ser = serial.Serial(self.port, self.baud, timeout=0.5)
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        if self.ser is not None:
+            self.ser.close()
+            self.ser = None
+
+    def send_and_recv(
+        self, cmd: bytes, timeout: float = 0.6, wakeup: bool = False, callback_id: bytes = b""
+    ) -> Optional[Tuple[int, int, bytes]]:
+        self.ser.reset_input_buffer()
+        if wakeup:
+            self.ser.write(b"\x00\x00\x00\x00")
+            time.sleep(0.1)
+        self.ser.write(cmd)
+
+        cb_len = len(callback_id)
+        deadline = time.time() + timeout
+        buf = bytearray()
+        while time.time() < deadline:
+            chunk = self.ser.read(self.ser.in_waiting or 1)
+            if not chunk:
+                continue
+            buf.extend(chunk)
+            parsed = _extract_frame(buf, cb_len, callback_id)
+            if parsed is not None:
+                return parsed
+        return None
+
+
+def _get_bleak():
+    try:
+        from bleak import BleakClient, BleakScanner
+        return BleakClient, BleakScanner
+    except ImportError as exc:
+        raise RuntimeError("bleak is required for BLE mode (pip install bleak)") from exc
+
+
+def _is_jbd_ble_device(device: Any, adv: Any = None) -> bool:
+    name = (getattr(device, "name", None) or (getattr(adv, "local_name", None) if adv else "") or "").lower()
+    uuids = [u.lower() for u in (getattr(adv, "service_uuids", None) or [])] if adv else []
+    return BLE_SVC_UUID in uuids or any(k in name for k in ("xiaoxiang", "jbd", "bms"))
+
+
+def scan_ble_devices(adapter: str = DEFAULT_ADAPTER, duration: float = 5.0) -> List[Tuple[str, str, Optional[int]]]:
+    """Scan for JBD/xiaoxiang BLE BMS devices using bleak."""
+    _, BleakScanner = _get_bleak()
+
+    async def _scan() -> List[Tuple[str, str, Optional[int]]]:
+        kw = {"adapter": adapter} if sys.platform.startswith("linux") else {}
+        discovered = await BleakScanner.discover(timeout=duration, return_adv=True, **kw)
+        results: List[Tuple[str, str, Optional[int]]] = []
+        for dev, adv in discovered.values():
+            if _is_jbd_ble_device(dev, adv):
+                results.append((dev.address, dev.name or adv.local_name or "", adv.rssi))
+        return results
+
+    return asyncio.run(_scan())
+
+
+class BleakBleTransport:
+    """Cross-platform BLE GATT transport using bleak (ff01 notify, ff02 write)."""
+
+    def __init__(
+        self,
+        mac: Optional[str] = None,
+        adapter: str = DEFAULT_ADAPTER,
+        scan_timeout: float = 5.0,
+        connect_retries: int = 10,
+        password: Optional[str] = None,
+        second_password: Optional[str] = None,
+    ):
+        self.mac = mac.upper() if mac else None
+        self.adapter = adapter
+        self.scan_timeout = scan_timeout
+        self.connect_retries = connect_retries  # 0 = infinite retries
+        self.password = password
+        self.second_password = second_password
+        self.BleakClient, self.BleakScanner = _get_bleak()
+        self.loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(self.loop)
+        self.client: Any = None
+        self.selected_device: Tuple[str, str] = ("", "")
+        self.rssi: Optional[int] = None
+        self._buf = bytearray()
+        self._event: Optional[asyncio.Event] = None
+        self._pending_result: Optional[Tuple[int, int, bytes]] = None
+        self._cb_len = 0
+        self._callback_id = b""
+        self._write_response = True
+        self._ffaa_event: Optional[asyncio.Event] = None
+        self._ffaa_cmd_id: Optional[int] = None
+        self._ffaa_payload: Optional[bytes] = None
+
+    @staticmethod
+    def _make_ffaa(cmd_id: int, data: bytes = b"") -> bytes:
+        body = bytes([cmd_id, len(data)]) + data
+        return b"\xff\xaa" + body + bytes([sum(body) & 0xFF])
+
+    @staticmethod
+    def _extract_ffaa(buf: bytearray, expected_cmd: int) -> Optional[bytes]:
+        while buf and buf[0] != 0xFF:
+            buf.pop(0)
+        while len(buf) >= 5:
+            if buf[1] != 0xAA or buf[2] != expected_cmd:
+                buf.pop(0)
+                while buf and buf[0] != 0xFF:
+                    buf.pop(0)
+                continue
+            pkg_len = buf[3] + 5
+            if len(buf) < pkg_len:
+                return None
+            frame = bytes(buf[:pkg_len])
+            if (sum(frame[2:-1]) & 0xFF) != frame[-1]:
+                buf.pop(0)
+                continue
+            del buf[:pkg_len]
+            return frame[4:-1]
+        return None
+
+    def _on_notify(self, _sender: Any, data: bytearray) -> None:
+        self._buf.extend(data)
+        if self._ffaa_event is not None and not self._ffaa_event.is_set() and self._ffaa_cmd_id is not None:
+            payload = self._extract_ffaa(self._buf, self._ffaa_cmd_id)
+            if payload is not None:
+                self._ffaa_payload = payload
+                self._ffaa_event.set()
+                return
+        parsed = _extract_frame(self._buf, self._cb_len, self._callback_id)
+        if parsed is not None:
+            self._pending_result = parsed
+            if self._event is not None:
+                self._event.set()
+
+    async def _ffaa_exchange_async(
+        self, client: Any, cmd_id: int, data: bytes = b"", timeout: float = 2.0
+    ) -> Optional[bytes]:
+        pkt = self._make_ffaa(cmd_id, data)
+        self._buf.clear()
+        self._ffaa_cmd_id = cmd_id
+        self._ffaa_payload = None
+        self._ffaa_event = asyncio.Event()
+        saved_client = self.client
+        self.client = client
+        try:
+            for i in range(0, len(pkt), 20):
+                await self._write_chunk(pkt[i : i + 20])
+            await asyncio.wait_for(self._ffaa_event.wait(), timeout=timeout)
+            return self._ffaa_payload
+        except asyncio.TimeoutError:
+            return None
+        finally:
+            self.client = saved_client
+            self._ffaa_event = None
+            self._ffaa_cmd_id = None
+
+    def _encode_mac_psw(self, rnd: int, psw: str) -> bytes:
+        mac_bytes = [int(x, 16) for x in (self.mac or "00:00:00:00:00:00").split(":")]
+        psw_bytes = psw.encode("ascii")[:6].ljust(6, b"\x00")
+        return bytes([((m ^ p) + rnd) & 0xFF for m, p in zip(mac_bytes, psw_bytes)])
+    
+    async def _authenticate_async(self, client: Any) -> None:
+        if self.password:
+            payload = await self._ffaa_exchange_async(client, 0x15, self.password.encode("ascii"), timeout=2.0)
+            if payload is None:
+                raise TimeoutError("BLE password auth timed out")
+            if not payload or payload[-1] != 0x00:
+                status = payload[-1] if payload else 0xFF
+                raise PermissionError(f"BLE password rejected by BMS (status=0x{status:02X})")
+            await asyncio.sleep(0.4)
+        
+        if self.second_password:
+            payload = await self._ffaa_exchange_async(client, 0x17, b"", timeout=2.0)
+            if payload is not None:
+                enc = self._encode_mac_psw(payload[0], self.second_password)
+                payload = await self._ffaa_exchange_async(client, 0x18, enc, timeout=2.0)
+                if payload is None:
+                    raise TimeoutError("BLE password auth timed out")
+                if not payload or payload[-1] != 0x00:
+                    status = payload[-1] if payload else 0xFF
+                    raise PermissionError(f"BLE password rejected by BMS (status=0x{status:02X})")
+
+    async def _connect_async(self) -> None:
+        kw = {"adapter": self.adapter} if sys.platform.startswith("linux") else {}
+        attempt = 0
+        need_scan = self.mac is None
+        while self.connect_retries == 0 or attempt < self.connect_retries:
+            attempt += 1
+            target: Any = self.mac
+            try:
+                if need_scan or target is None:
+                    def _match(d: Any, adv: Any) -> bool:
+                        ok = (d.address.upper() == self.mac) if self.mac else _is_jbd_ble_device(d, adv)
+                        if ok and adv is not None:
+                            self.rssi = getattr(adv, "rssi", None)
+                        return ok
+
+                    dev = await self.BleakScanner.find_device_by_filter(
+                        _match, timeout=self.scan_timeout, **kw
+                    )
+                    if dev is None:
+                        raise RuntimeError("No matching BLE BMS found during scan")
+                    target = dev
+                    if self.mac is None:
+                        self.mac = dev.address
+                        self.selected_device = (dev.address, dev.name or "")
+                        print(f"Auto-connected BLE BMS: {dev.address} ({dev.name or 'Unknown'})", file=sys.stderr)
+                    need_scan = False
+                    await asyncio.sleep(0.5)
+
+                client = self.BleakClient(target, timeout=12.0, **kw)
+                try:
+                    await client.connect()
+                    await client.start_notify(BLE_RX_UUID, self._on_notify)
+                    await asyncio.sleep(0.15)
+                    await self._authenticate_async(client)
+                    self.client = client
+                    return
+                except Exception:
+                    try:
+                        await client.disconnect()
+                    except Exception:
+                        pass
+                    raise
+            except PermissionError:
+                raise
+            except Exception as exc:
+                if "not found" in str(exc).lower() or "no matching" in str(exc).lower():
+                    need_scan = True
+                if self.connect_retries != 0 and attempt >= self.connect_retries:
+                    raise
+                delay = min(1.0 + attempt * 0.5, 5.0)
+                print(f"BLE connect attempt {attempt} failed ({exc}), retrying in {delay:.1f}s...", file=sys.stderr)
+                await asyncio.sleep(delay)
+
+    async def _write_chunk(self, data: bytes) -> None:
+        try:
+            await self.client.write_gatt_char(BLE_TX_UUID, data, response=self._write_response)
+        except Exception as exc:
+            if self._write_response and "not permitted" in str(exc).lower():
+                self._write_response = False
+                await self.client.write_gatt_char(BLE_TX_UUID, data, response=False)
+            else:
+                raise
+
+    async def _write_and_wait(
+        self, cmd: bytes, timeout: float, wakeup: bool, callback_id: bytes
+    ) -> Optional[Tuple[int, int, bytes]]:
+        self._buf.clear()
+        self._pending_result = None
+        self._cb_len = len(callback_id)
+        self._callback_id = callback_id
+        self._event = asyncio.Event()
+
+        if wakeup:
+            await self._write_chunk(b"\x00\x00\x00\x00")
+            await asyncio.sleep(0.1)
+
+        for i in range(0, len(cmd), 20):
+            await self._write_chunk(cmd[i : i + 20])
+
+        try:
+            await asyncio.wait_for(self._event.wait(), timeout=max(timeout, 1.5))
+        except asyncio.TimeoutError:
+            return None
+        return self._pending_result
+
+    async def _exchange_async(
+        self, cmd: bytes, timeout: float, wakeup: bool, callback_id: bytes, retries: int = 3
+    ) -> Optional[Tuple[int, int, bytes]]:
+        for attempt in range(max(1, retries)):
+            if self.client is None or not self.client.is_connected:
+                await self._close_async()
+                await self._connect_async()
+            try:
+                res = await self._write_and_wait(cmd, timeout, wakeup, callback_id)
+                if res is not None:
+                    return res
+                if not self.client or not self.client.is_connected:
+                    await self._close_async()
+            except Exception:
+                await self._close_async()
+                if attempt == retries - 1:
+                    raise
+            if attempt < retries - 1:
+                await asyncio.sleep(0.2)
+        return None
+
+    async def _close_async(self) -> None:
+        if self.client is not None:
+            try:
+                await self.client.stop_notify(BLE_RX_UUID)
+            except Exception:
+                pass
+            try:
+                await self.client.disconnect()
+            except Exception:
+                pass
+            self.client = None
+
+    def __enter__(self) -> "BleakBleTransport":
+        self.loop.run_until_complete(self._connect_async())
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        try:
+            self.loop.run_until_complete(self._close_async())
+            pending = asyncio.all_tasks(self.loop)
+            for task in pending:
+                task.cancel()
+            if pending:
+                self.loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+        except Exception:
+            pass
+        finally:
+            self.loop.close()
+
+    def send_and_recv(
+        self, cmd: bytes, timeout: float = 1.0, wakeup: bool = False, callback_id: bytes = b"", retries: int = 3
+    ) -> Optional[Tuple[int, int, bytes]]:
+        return self.loop.run_until_complete(self._exchange_async(cmd, timeout, wakeup, callback_id, retries=retries))
+
+    def get_rssi(self) -> Optional[int]:
+        """Return live LE link RSSI on Linux (via btmgmt) when connected, else last scanned RSSI."""
+        if sys.platform.startswith("linux") and self.mac and self.client and self.client.is_connected:
+            btmgmt = shutil.which("btmgmt")
+            if btmgmt:
+                try:
+                    out = subprocess.check_output(
+                        [btmgmt, "-i", self.adapter, "conn-info", "-t", "1", self.mac],
+                        stderr=subprocess.DEVNULL,
+                        text=True,
+                        timeout=0.8,
+                    )
+                    m = re.search(r"\bRSSI\s+(-?\d+)", out)
+                    if m:
+                        self.rssi = int(m.group(1))
+                except Exception:
+                    pass
+        return self.rssi
+
+
+def send_and_recv(
+    conn: Any, cmd: bytes, timeout: float = 0.6, wakeup: bool = False, callback_id: bytes = b"", retries: int = 3
+) -> Optional[Tuple[int, int, bytes]]:
+    if isinstance(conn, BleakBleTransport):
+        return conn.send_and_recv(cmd, timeout=timeout, wakeup=wakeup, callback_id=callback_id, retries=retries)
+    return conn.send_and_recv(cmd, timeout=timeout, wakeup=wakeup, callback_id=callback_id)
+
+
+def enter_factory(conn: Any, wakeup: bool = False, callback_id: bytes = b"") -> bool:
+    res = send_and_recv(conn, make_cmd(0x5A, 0x00, b"\x56\x78", callback_id), wakeup=wakeup, callback_id=callback_id)
     return bool(res and res[1] == 0x00)
 
 
-def exit_factory(
-    ser: serial.Serial, save: bool = False, wakeup: bool = False, callback_id: bytes = b""
-) -> bool:
+def exit_factory(conn: Any, save: bool = False, callback_id: bytes = b"") -> bool:
     data = b"\x28\x28" if save else b"\x00\x00"
-    res = send_and_recv(
-        ser, make_cmd(0x5A, 0x01, data, callback_id), wakeup=wakeup, callback_id=callback_id
-    )
+    res = send_and_recv(conn, make_cmd(0x5A, 0x01, data, callback_id), callback_id=callback_id)
     return bool(res and res[1] == 0x00)
+
+
+@contextmanager
+def factory_mode(conn: Any, save_flag: Optional[List[bool]] = None, wakeup: bool = False, callback_id: bytes = b"") -> Iterator[None]:
+    """Enter factory mode, yield, and exit (saving if save_flag[0] is True)."""
+    if not enter_factory(conn, wakeup=wakeup, callback_id=callback_id):
+        print("Failed to enter factory mode.")
+        sys.exit(1)
+    try:
+        yield
+    finally:
+        save = bool(save_flag and save_flag[0])
+        ok = exit_factory(conn, save=save, callback_id=callback_id)
+        if save_flag is not None:
+            print(f"Exit factory (save={save}) -> {'OK' if ok else 'FAIL'}")
 
 
 def format_reg_value(raw_bytes: bytes, value_type: str) -> str:
@@ -338,47 +690,28 @@ def format_reg_value(raw_bytes: bytes, value_type: str) -> str:
         return raw_bytes.hex(" ").upper()
     u16 = struct.unpack(">H", raw_bytes[:2])[0]
     s16 = struct.unpack(">h", raw_bytes[:2])[0]
-    if value_type == "cap":
-        return f"{u16 / 100.0:.2f}"
-    if value_type == "pack_v":
-        return f"{u16 / 100.0:.2f}"
-    if value_type == "mv":
-        return f"{u16}"
-    if value_type == "temp":
-        return f"{(u16 - 2731) / 10.0:.1f}"
-    if value_type == "chg_i":
+    if value_type in ("cap", "pack_v", "chg_i"):
         return f"{u16 / 100.0:.2f}"
     if value_type == "dsg_i":
         return f"{abs(s16) / 100.0:.2f}"
+    if value_type == "temp":
+        return f"{(u16 - 2731) / 10.0:.1f}"
     if value_type == "hex":
         return f"0x{u16:04X}"
     if value_type == "date":
-        year = ((u16 >> 9) & 0x7F) + 2000
-        month = (u16 >> 5) & 0x0F
-        day = u16 & 0x1F
-        return f"{year}-{month:02d}-{day:02d} (0x{u16:04X})"
+        return f"{((u16 >> 9) & 0x7F) + 2000}-{(u16 >> 5) & 0x0F:02d}-{u16 & 0x1F:02d} (0x{u16:04X})"
     if value_type == "delay_pair":
         return f"{(u16 >> 8) & 0xFF}s / {u16 & 0xFF}s (0x{u16:04X})"
     return f"{u16}"
 
 
-def read_single_params(ser: serial.Serial, wakeup: bool = False, callback_id: bytes = b"") -> None:
-    if not enter_factory(ser, wakeup=wakeup, callback_id=callback_id):
-        print("Failed to enter factory mode.")
-        return
-    try:
+def read_single_params(conn: Any, wakeup: bool = False, callback_id: bytes = b"") -> None:
+    with factory_mode(conn, wakeup=wakeup, callback_id=callback_id):
         print("\n========== JBD BMS Parameters (Single Registers) ==========")
         for reg, label, vtype in SINGLE_PARAM_REGS:
-            res = send_and_recv(
-                ser, make_cmd(0xA5, reg, callback_id=callback_id), timeout=0.4, callback_id=callback_id
-            )
-            if res and res[1] == 0x00 and res[2]:
-                val_str = format_reg_value(res[2], vtype)
-                print(f"0x{reg:02X}  {label:<32}: {val_str}")
-            else:
-                print(f"0x{reg:02X}  {label:<32}: [{format_status(res)}]")
-    finally:
-        exit_factory(ser, save=False, callback_id=callback_id)
+            res = send_and_recv(conn, make_cmd(0xA5, reg, callback_id=callback_id), timeout=0.4, callback_id=callback_id)
+            val_str = format_reg_value(res[2], vtype) if (res and res[1] == 0x00 and res[2]) else f"[{format_status(res)}]"
+            print(f"0x{reg:02X}  {label:<32}: {val_str}")
 
 
 def parse_basic_info(data: bytes) -> Dict[str, Any]:
@@ -389,39 +722,21 @@ def parse_basic_info(data: bytes) -> Dict[str, Any]:
     cycles = struct.unpack(">H", data[8:10])[0]
 
     prod_raw = struct.unpack(">H", data[10:12])[0]
-    year = ((prod_raw >> 9) & 0x7F) + 2000
-    month = (prod_raw >> 5) & 0x0F
-    day = prod_raw & 0x1F
-
-    bal_low = struct.unpack(">H", data[12:14])[0]
-    bal_high = struct.unpack(">H", data[14:16])[0]
-    bal_mask = (bal_high << 16) | bal_low
-    balancing = [i + 1 for i in range(32) if (bal_mask >> i) & 1]
-
+    bal_mask = (struct.unpack(">H", data[14:16])[0] << 16) | struct.unpack(">H", data[12:14])[0]
     prot_raw = struct.unpack(">H", data[16:18])[0]
-    prot_active = [name for bit, name in PROTECTION_FLAGS.items() if (prot_raw >> bit) & 1]
-
     sw_ver = f"V{data[18] >> 4}.{data[18] & 0x0F}"
-    rsoc = data[19]
-    mos_raw = data[20]
-    cell_count = data[21]
-    ntc_count = data[22]
+    rsoc, mos_raw, cell_count, ntc_count = data[19], data[20], data[21], data[22]
 
     temps: List[float] = []
     offset = 23
     for _ in range(ntc_count):
         if offset + 2 <= len(data):
-            raw_t = struct.unpack(">H", data[offset : offset + 2])[0]
-            temps.append(round((raw_t - 2731) / 10.0, 1))
+            temps.append(round((struct.unpack(">H", data[offset : offset + 2])[0] - 2731) / 10.0, 1))
             offset += 2
 
     humidity = data[offset] if offset < len(data) else None
     offset += 1
-    ver_str = (
-        data[offset : offset + 13].decode("ascii", errors="ignore").strip("\x00 ")
-        if offset + 13 <= len(data)
-        else ""
-    )
+    ver_str = data[offset : offset + 13].decode("ascii", errors="ignore").strip("\x00 ") if offset + 13 <= len(data) else ""
 
     return {
         "total_v": total_v,
@@ -431,9 +746,9 @@ def parse_basic_info(data: bytes) -> Dict[str, Any]:
         "nom_cap": nom_cap,
         "rsoc": rsoc,
         "cycles": cycles,
-        "prod_date": f"{year}-{month:02d}-{day:02d}",
-        "balancing": balancing,
-        "protection": prot_active,
+        "prod_date": f"{((prod_raw >> 9) & 0x7F) + 2000}-{(prod_raw >> 5) & 0x0F:02d}-{prod_raw & 0x1F:02d}",
+        "balancing": [i + 1 for i in range(32) if (bal_mask >> i) & 1],
+        "protection": [name for bit, name in PROTECTION_FLAGS.items() if (prot_raw >> bit) & 1],
         "sw_ver": sw_ver,
         "ver_str": ver_str,
         "chg_mos": bool(mos_raw & 0x01),
@@ -447,30 +762,15 @@ def parse_basic_info(data: bytes) -> Dict[str, Any]:
 def parse_gprs_info(data: bytes) -> Dict[str, Any]:
     """Parse 0x0F GPRS comprehensive report payload (Section 6)."""
     status_byte = data[0]
-    status_flags = [name for bit, name in GPRS_STATUS_FLAGS.items() if (status_byte >> bit) & 1]
-    total_v = struct.unpack(">H", data[1:3])[0] / 100.0
-    current = struct.unpack(">h", data[3:5])[0] / 100.0
-    rsoc = data[5]
-    rem_cap = struct.unpack(">H", data[6:8])[0] / 100.0
-    full_cap = struct.unpack(">H", data[8:10])[0] / 100.0
     prot_raw = struct.unpack(">H", data[10:12])[0]
-    prot_active = [name for bit, name in PROTECTION_FLAGS.items() if (prot_raw >> bit) & 1]
-    max_cell = struct.unpack(">H", data[12:14])[0] / 1000.0
-    min_cell = struct.unpack(">H", data[14:16])[0] / 1000.0
-    bal_low = struct.unpack(">H", data[16:18])[0]
-    bal_high = struct.unpack(">H", data[18:20])[0]
-    bal_mask = (bal_high << 16) | bal_low
-    balancing = [i + 1 for i in range(32) if (bal_mask >> i) & 1]
-    cycles = struct.unpack(">H", data[20:22])[0]
-    mos_raw = data[22]
-    ntc_count = data[23]
+    bal_mask = (struct.unpack(">H", data[18:20])[0] << 16) | struct.unpack(">H", data[16:18])[0]
+    mos_raw, ntc_count = data[22], data[23]
 
     offset = 24
     temps: List[float] = []
     for _ in range(ntc_count):
         if offset + 2 <= len(data):
-            raw_t = struct.unpack(">H", data[offset : offset + 2])[0]
-            temps.append(round((raw_t - 2731) / 10.0, 1))
+            temps.append(round((struct.unpack(">H", data[offset : offset + 2])[0] - 2731) / 10.0, 1))
             offset += 2
 
     cell_count = data[offset] if offset < len(data) else 0
@@ -481,59 +781,42 @@ def parse_gprs_info(data: bytes) -> Dict[str, Any]:
             cells.append(struct.unpack(">H", data[offset : offset + 2])[0] / 1000.0)
             offset += 2
 
-    cur_state_code = data[offset] if offset < len(data) else None
+    cur_code = data[offset] if offset < len(data) else None
     offset += 1
-    recent_chg_cap = (
-        struct.unpack(">H", data[offset : offset + 2])[0] / 100.0
-        if offset + 2 <= len(data)
-        else None
-    )
+    recent_chg = struct.unpack(">H", data[offset : offset + 2])[0] / 100.0 if offset + 2 <= len(data) else None
     offset += 2
-    runtime_min = (
-        struct.unpack(">H", data[offset : offset + 2])[0]
-        if offset + 2 <= len(data)
-        else None
-    )
+    runtime_min = struct.unpack(">H", data[offset : offset + 2])[0] if offset + 2 <= len(data) else None
     offset += 2
-    seq_no = (
-        struct.unpack(">H", data[offset : offset + 2])[0]
-        if offset + 2 <= len(data)
-        else None
-    )
+    seq_no = struct.unpack(">H", data[offset : offset + 2])[0] if offset + 2 <= len(data) else None
     offset += 2
     humidity = data[offset] if offset < len(data) else None
 
     return {
-        "status_flags": status_flags,
-        "total_v": total_v,
-        "current": current,
-        "rsoc": rsoc,
-        "rem_cap": rem_cap,
-        "full_cap": full_cap,
-        "protection": prot_active,
-        "max_cell": max_cell,
-        "min_cell": min_cell,
-        "balancing": balancing,
-        "cycles": cycles,
+        "status_flags": [name for bit, name in GPRS_STATUS_FLAGS.items() if (status_byte >> bit) & 1],
+        "total_v": struct.unpack(">H", data[1:3])[0] / 100.0,
+        "current": struct.unpack(">h", data[3:5])[0] / 100.0,
+        "rsoc": data[5],
+        "rem_cap": struct.unpack(">H", data[6:8])[0] / 100.0,
+        "full_cap": struct.unpack(">H", data[8:10])[0] / 100.0,
+        "protection": [name for bit, name in PROTECTION_FLAGS.items() if (prot_raw >> bit) & 1],
+        "max_cell": struct.unpack(">H", data[12:14])[0] / 1000.0,
+        "min_cell": struct.unpack(">H", data[14:16])[0] / 1000.0,
+        "balancing": [i + 1 for i in range(32) if (bal_mask >> i) & 1],
+        "cycles": struct.unpack(">H", data[20:22])[0],
         "chg_mos": bool(mos_raw & 0x01),
         "dsg_mos": bool(mos_raw & 0x02),
         "temps": temps,
         "cells": cells,
-        "cur_state_code": cur_state_code,
-        "cur_state": GPRS_CURRENT_STATES.get(cur_state_code, f"Code {cur_state_code}")
-        if cur_state_code is not None
-        else None,
-        "recent_chg_cap": recent_chg_cap,
+        "cur_state": GPRS_CURRENT_STATES.get(cur_code, f"Code {cur_code}") if cur_code is not None else None,
+        "recent_chg_cap": recent_chg,
         "runtime_min": runtime_min,
         "seq_no": seq_no,
         "humidity": humidity,
     }
 
 
-def show_gprs_info(ser: serial.Serial, wakeup: bool = False, callback_id: bytes = b"") -> None:
-    res = send_and_recv(
-        ser, make_cmd(0xA5, 0x0F, callback_id=callback_id), timeout=1.0, wakeup=wakeup, callback_id=callback_id
-    )
+def show_gprs_info(conn: Any, wakeup: bool = False, callback_id: bytes = b"") -> None:
+    res = send_and_recv(conn, make_cmd(0xA5, 0x0F, callback_id=callback_id), timeout=1.0, wakeup=wakeup, callback_id=callback_id)
     if not res or res[1] != 0x00:
         print(f"0x0F GPRS info failed: {format_status(res)}")
         return
@@ -557,131 +840,66 @@ def show_gprs_info(ser: serial.Serial, wakeup: bool = False, callback_id: bytes 
 
 
 def parse_protect_stats(data: bytes) -> Dict[str, int]:
-    stats: Dict[str, int] = {}
-    for i, name in enumerate(PROTECT_STAT_NAMES):
-        off = i * 2
-        if off + 2 <= len(data):
-            stats[name] = struct.unpack(">H", data[off : off + 2])[0]
-    return stats
+    return {
+        name: struct.unpack(">H", data[i * 2 : i * 2 + 2])[0]
+        for i, name in enumerate(PROTECT_STAT_NAMES)
+        if i * 2 + 2 <= len(data)
+    }
 
 
-def show_protect_stats(ser: serial.Serial, wakeup: bool = False, callback_id: bytes = b"") -> None:
-    res_aa = send_and_recv(
-        ser, make_cmd(0xA5, 0xAA, callback_id=callback_id), timeout=1.0, wakeup=wakeup, callback_id=callback_id
-    )
+def show_protect_stats(conn: Any, wakeup: bool = False, callback_id: bytes = b"") -> None:
+    res_aa = send_and_recv(conn, make_cmd(0xA5, 0xAA, callback_id=callback_id), timeout=1.0, wakeup=wakeup, callback_id=callback_id)
     if res_aa and res_aa[1] == 0x00:
-        stats = parse_protect_stats(res_aa[2])
         print("\n========== Protection Statistics (0xAA) ==========")
-        for k, v in stats.items():
+        for k, v in parse_protect_stats(res_aa[2]).items():
             print(f"{k:<28}: {v}")
     else:
         print(f"0xAA protection statistics failed: {format_status(res_aa)}")
 
 
-def _decode_block_value(raw_bytes: bytes, fmt: str, scale: Any) -> Any:
-    val = struct.unpack(fmt, raw_bytes)[0]
-    if scale == "temp":
-        return round((val - 2731) / 10.0, 1)
-    if scale == "hex":
-        return val
-    if scale == 1:
-        return val
-    return round(val * scale, 4)
-
-
-def _encode_block_value(val: float, fmt: str, scale: Any) -> bytes:
-    if scale == "temp":
-        raw = int(round(val * 10.0 + 2731))
-    elif scale == "hex":
-        raw = int(val)
-    elif scale == 1:
-        raw = int(round(val))
-    else:
-        raw = int(round(val / scale))
-    return struct.pack(fmt, raw)
-
-
 def parse_param_block(data: bytes, fields: list, expected_len: int) -> Tuple[Dict[str, Any], bool]:
     if len(data) < expected_len:
         raise ValueError(f"Expected {expected_len} bytes, got {len(data)}")
-    body = data[: expected_len - 2]
-    crc_recv = struct.unpack(">H", data[expected_len - 2 : expected_len])[0]
-    crc_ok = crc_recv == crc16_modbus(body)
+    crc_ok = struct.unpack(">H", data[expected_len - 2 : expected_len])[0] == crc16_modbus(data[: expected_len - 2])
     parsed: Dict[str, Any] = {}
     for key, off, fmt, scale, _unit, _desc in fields:
-        size = struct.calcsize(fmt)
-        parsed[key] = _decode_block_value(data[off : off + size], fmt, scale)
+        val = struct.unpack(fmt, data[off : off + struct.calcsize(fmt)])[0]
+        if scale == "temp":
+            parsed[key] = round((val - 2731) / 10.0, 1)
+        elif scale in ("hex", 1):
+            parsed[key] = val
+        else:
+            parsed[key] = round(val * scale, 4)
     return parsed, crc_ok
 
 
-def show_f2_params(ser: serial.Serial, wakeup: bool = False, callback_id: bytes = b"") -> None:
-    if not enter_factory(ser, wakeup=wakeup, callback_id=callback_id):
-        print("Failed to enter factory mode.")
-        return
-    try:
-        res = send_and_recv(
-            ser, make_cmd(0xA5, 0xF2, callback_id=callback_id), timeout=1.0, callback_id=callback_id
-        )
+def show_param_block(conn: Any, reg: int, fields: list, expected_len: int, title: str, wakeup: bool = False, callback_id: bytes = b"") -> None:
+    with factory_mode(conn, wakeup=wakeup, callback_id=callback_id):
+        res = send_and_recv(conn, make_cmd(0xA5, reg, callback_id=callback_id), timeout=1.0, callback_id=callback_id)
         if not res or res[1] != 0x00:
-            print(f"Read 0xF2 failed: {format_status(res)}")
+            print(f"Read 0x{reg:02X} failed: {format_status(res)}")
             return
-        parsed, crc_ok = parse_param_block(res[2], F2_FIELDS, 53)
-        print(f"\n========== 0xF2 Protection Parameters (CRC: {'OK' if crc_ok else 'MISMATCH'}) ==========")
-        for key, _off, _fmt, scale, unit, desc in F2_FIELDS:
+        parsed, crc_ok = parse_param_block(res[2], fields, expected_len)
+        print(f"\n========== 0x{reg:02X} {title} (CRC: {'OK' if crc_ok else 'MISMATCH'}) ==========")
+        for key, _off, fmt, scale, unit, desc in fields:
             v = parsed[key]
-            v_str = f"0x{v:02X}" if scale == "hex" else f"{v} {unit}".strip()
+            v_str = f"0x{v:0{struct.calcsize(fmt)*2}X}" if scale == "hex" else f"{v} {unit}".strip()
             print(f"{key:<18} ({desc:<28}): {v_str}")
-        scd = parsed["scd_cfg"]
-        rsns = (scd >> 7) & 1
-        scd_d = (scd >> 3) & 0x03
-        scd_t = scd & 0x07
-        scd_mv = (SCD_THRESH_MV_RSNS1 if rsns else SCD_THRESH_MV_RSNS0)[scd_t]
-        ocd = parsed["ocd_cfg"]
-        ocd_d = (ocd >> 4) & 0x07
-        ocd_t = ocd & 0x0F
-        ocd_mv = (OCD_THRESH_MV_RSNS1 if rsns else OCD_THRESH_MV_RSNS0)[ocd_t]
-        print(f"  -> SCD decoded: RSNS={rsns}, delay={SCD_DELAY_US[scd_d]} us, threshold={scd_mv} mV")
-        print(f"  -> OCD decoded: delay={OCD_DELAY_MS[ocd_d]} ms, threshold={ocd_mv} mV")
-    finally:
-        exit_factory(ser, save=False, callback_id=callback_id)
+        if reg == 0xF2:
+            scd, ocd = parsed["scd_cfg"], parsed["ocd_cfg"]
+            rsns = (scd >> 7) & 1
+            scd_mv = (SCD_THRESH_MV_RSNS1 if rsns else SCD_THRESH_MV_RSNS0)[scd & 0x07]
+            ocd_mv = (OCD_THRESH_MV_RSNS1 if rsns else OCD_THRESH_MV_RSNS0)[ocd & 0x0F]
+            print(f"  -> SCD decoded: RSNS={rsns}, delay={SCD_DELAY_US[(scd >> 3) & 0x03]} us, threshold={scd_mv} mV")
+            print(f"  -> OCD decoded: delay={OCD_DELAY_MS[(ocd >> 4) & 0x07]} ms, threshold={ocd_mv} mV")
+        elif reg == 0xF3:
+            funcs = [name for bit, name in FUNC_CONFIG_BITS.items() if (parsed["func_cfg"] >> bit) & 1]
+            ntcs = [i + 1 for i in range(16) if (parsed["ntc_cfg"] >> i) & 1]
+            print(f"  -> Enabled funcs: {', '.join(funcs) if funcs else 'None'}")
+            print(f"  -> Enabled NTCs : {ntcs}")
 
 
-def show_f3_params(ser: serial.Serial, wakeup: bool = False, callback_id: bytes = b"") -> None:
-    if not enter_factory(ser, wakeup=wakeup, callback_id=callback_id):
-        print("Failed to enter factory mode.")
-        return
-    try:
-        res = send_and_recv(
-            ser, make_cmd(0xA5, 0xF3, callback_id=callback_id), timeout=1.0, callback_id=callback_id
-        )
-        if not res or res[1] != 0x00:
-            print(f"Read 0xF3 failed: {format_status(res)}")
-            return
-        parsed, crc_ok = parse_param_block(res[2], F3_FIELDS, 52)
-        print(f"\n========== 0xF3 System Parameters (CRC: {'OK' if crc_ok else 'MISMATCH'}) ==========")
-        for key, _off, _fmt, scale, unit, desc in F3_FIELDS:
-            v = parsed[key]
-            v_str = f"0x{v:04X}" if scale == "hex" else f"{v} {unit}".strip()
-            print(f"{key:<18} ({desc:<28}): {v_str}")
-        func_cfg = parsed["func_cfg"]
-        enabled_funcs = [name for bit, name in FUNC_CONFIG_BITS.items() if (func_cfg >> bit) & 1]
-        ntc_cfg = parsed["ntc_cfg"]
-        enabled_ntcs = [i + 1 for i in range(16) if (ntc_cfg >> i) & 1]
-        print(f"  -> Enabled funcs: {', '.join(enabled_funcs) if enabled_funcs else 'None'}")
-        print(f"  -> Enabled NTCs : {enabled_ntcs}")
-    finally:
-        exit_factory(ser, save=False, callback_id=callback_id)
-
-
-def write_param_block(
-    ser: serial.Serial,
-    reg: int,
-    fields: list,
-    expected_len: int,
-    updates: List[str],
-    wakeup: bool = False,
-    callback_id: bytes = b"",
-) -> None:
+def write_param_block(conn: Any, reg: int, fields: list, expected_len: int, updates: List[str], wakeup: bool = False, callback_id: bytes = b"") -> None:
     field_map = {f[0]: f for f in fields}
     parsed_updates: Dict[str, float] = {}
     for item in updates:
@@ -694,67 +912,47 @@ def write_param_block(
             return
         parsed_updates[k] = float(int(v_str, 0)) if field_map[k][3] == "hex" else float(v_str)
 
-    if not enter_factory(ser, wakeup=wakeup, callback_id=callback_id):
-        print("Failed to enter factory mode.")
-        return
-    saved = False
-    try:
-        res = send_and_recv(
-            ser, make_cmd(0xA5, reg, callback_id=callback_id), timeout=1.0, callback_id=callback_id
-        )
+    save_flag = [False]
+    with factory_mode(conn, save_flag=save_flag, wakeup=wakeup, callback_id=callback_id):
+        res = send_and_recv(conn, make_cmd(0xA5, reg, callback_id=callback_id), timeout=1.0, callback_id=callback_id)
         if not res or res[1] != 0x00 or len(res[2]) < expected_len:
             print(f"Read 0x{reg:02X} before write failed: {format_status(res)}")
             return
         buf = bytearray(res[2][: expected_len - 2])
         for k, v in parsed_updates.items():
             _, off, fmt, scale, _, _ = field_map[k]
-            enc = _encode_block_value(v, fmt, scale)
+            raw = int(round(v * 10.0 + 2731)) if scale == "temp" else (int(v) if scale == "hex" else int(round(v / scale)))
+            enc = struct.pack(fmt, raw)
             buf[off : off + len(enc)] = enc
-        crc = crc16_modbus(bytes(buf))
-        payload = bytes(buf) + struct.pack(">H", crc)
-        wr = send_and_recv(
-            ser, make_cmd(0x5A, reg, payload, callback_id=callback_id), timeout=1.0, callback_id=callback_id
-        )
+        payload = bytes(buf) + struct.pack(">H", crc16_modbus(bytes(buf)))
+        wr = send_and_recv(conn, make_cmd(0x5A, reg, payload, callback_id), timeout=1.0, callback_id=callback_id)
         print(f"Write 0x{reg:02X} -> {format_status(wr)}")
-        saved = bool(wr and wr[1] == 0x00)
-    finally:
-        ok = exit_factory(ser, save=saved, callback_id=callback_id)
-        print(f"Exit factory (save={saved}) -> {'OK' if ok else 'FAIL'}")
+        save_flag[0] = bool(wr and wr[1] == 0x00)
 
 
-def show_all_status(ser: serial.Serial, wakeup: bool = False, callback_id: bytes = b"") -> None:
-    res03 = send_and_recv(
-        ser, make_cmd(0xA5, 0x03, callback_id=callback_id), timeout=1.0, wakeup=wakeup, callback_id=callback_id
-    )
+def show_all_status(
+    conn: Any, wakeup: bool = False, callback_id: bytes = b"", include_f6: bool = True
+) -> bool:
+    """Print basic info, cell voltages, hardware version, and optional 0xF6 resistance. Returns True if 0xF6 responded."""
+    res03 = send_and_recv(conn, make_cmd(0xA5, 0x03, callback_id=callback_id), timeout=1.0, wakeup=wakeup, callback_id=callback_id)
     if not res03 or res03[1] != 0x00:
         print(f"Failed to read basic info (0x03): {format_status(res03)}")
-        return
+        return False
     info = parse_basic_info(res03[2])
 
-    res04 = send_and_recv(
-        ser, make_cmd(0xA5, 0x04, callback_id=callback_id), timeout=1.0, callback_id=callback_id
-    )
-    cells = (
-        [
-            struct.unpack(">H", res04[2][i : i + 2])[0] / 1000.0
-            for i in range(0, len(res04[2]), 2)
-        ]
-        if res04 and res04[1] == 0x00
-        else []
-    )
+    res04 = send_and_recv(conn, make_cmd(0xA5, 0x04, callback_id=callback_id), timeout=1.0, callback_id=callback_id)
+    cells = [struct.unpack(">H", res04[2][i : i + 2])[0] / 1000.0 for i in range(0, len(res04[2]), 2)] if (res04 and res04[1] == 0x00) else []
 
-    res05 = send_and_recv(
-        ser, make_cmd(0xA5, 0x05, callback_id=callback_id), timeout=1.0, callback_id=callback_id
-    )
-    hw_ver = (
-        res05[2].decode("ascii", errors="replace").strip("\x00 ")
-        if res05 and res05[1] == 0x00
-        else "Unknown"
-    )
+    res05 = send_and_recv(conn, make_cmd(0xA5, 0x05, callback_id=callback_id), timeout=1.0, callback_id=callback_id)
+    hw_ver = res05[2].decode("ascii", errors="replace").strip("\x00 ") if (res05 and res05[1] == 0x00) else "Unknown"
 
     print("\n========== JBD BMS Basic Info (0x03/0x04/0x05) ==========")
     ver_extra = f" / {info['ver_str']}" if info["ver_str"] else ""
     print(f"Hardware  : {hw_ver}  (FW: {info['sw_ver']}{ver_extra}, Date: {info['prod_date']})")
+    if isinstance(conn, BleakBleTransport) and conn.mac:
+        rssi = conn.get_rssi()
+        rssi_str = f"  (RSSI: {rssi} dBm)" if rssi is not None else ""
+        print(f"BLE       : {conn.mac}{rssi_str}")
     print(f"Voltage   : {info['total_v']:.2f} V")
     print(f"Current   : {info['current']:.2f} A  ({info['power_w']:.2f} W)")
     print(f"Capacity  : {info['rem_cap']:.2f} / {info['nom_cap']:.2f} Ah  ({info['rsoc']}%)")
@@ -766,330 +964,325 @@ def show_all_status(ser: serial.Serial, wakeup: bool = False, callback_id: bytes
     print(f"NTC Temps : {', '.join(f'{t} C' for t in info['temps'])}{hum_str}")
 
     if cells:
-        diff_mv = (max(cells) - min(cells)) * 1000
         print("Cell Volt : " + " | ".join(f"C{i+1}: {v:.3f}V" for i, v in enumerate(cells)))
-        print(f"Max Delta : {diff_mv:.0f} mV")
+        print(f"Max Delta : {(max(cells) - min(cells)) * 1000:.0f} mV")
 
-    # 0xF6 Cell internal resistance
-    res_f6 = send_and_recv(
-        ser, make_cmd(0xA5, 0xF6, callback_id=callback_id), timeout=1.0, callback_id=callback_id
-    )
+    if not include_f6:
+        return False
+    res_f6 = send_and_recv(conn, make_cmd(0xA5, 0xF6, callback_id=callback_id), timeout=1.0, callback_id=callback_id, retries=1)
     if res_f6 and res_f6[1] == 0x00 and res_f6[2]:
-        res_vals = [
-            struct.unpack(">h", res_f6[2][i : i + 2])[0] / 10.0
-            for i in range(0, min(len(res_f6[2]), info["cell_count"] * 2), 2)
-        ]
+        res_vals = [struct.unpack(">h", res_f6[2][i : i + 2])[0] / 10.0 for i in range(0, min(len(res_f6[2]), info["cell_count"] * 2), 2)]
         print("\n========== Cell Internal Resistance (0xF6) ==========")
         print(" | ".join(f"C{i+1}: {r:.1f}mOhm" for i, r in enumerate(res_vals)))
+        return True
+    return False
 
 
-def show_sn(ser: serial.Serial, wakeup: bool = False, callback_id: bytes = b"") -> None:
-    if not enter_factory(ser, wakeup=wakeup, callback_id=callback_id):
-        print("Failed to enter factory mode.")
-        return
+def watch_status(
+    conn: Any, interval: float, use_gprs: bool = False, wakeup: bool = False, callback_id: bytes = b""
+) -> None:
+    """Continuously refresh status over a single persistent connection without flicker."""
+    is_tty = sys.stdout.isatty()
+    include_f6 = True
+    first = True
+    if is_tty:
+        sys.stdout.write("\033[?25l\033[2J")
+        sys.stdout.flush()
     try:
-        r = send_and_recv(ser, make_cmd(0xA5, 0xA2, callback_id=callback_id), callback_id=callback_id)
-        if r and r[1] == 0x00 and r[2]:
-            sn_len = r[2][0]
-            sn_str = r[2][1 : 1 + sn_len].decode("ascii", errors="replace")
-            print(f"\nSN (0xA2) : {sn_str if sn_str else '(empty)'}")
-        else:
-            print(f"\nRead SN (0xA2) -> {format_status(r)}")
+        while True:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Refresh every {interval}s (Ctrl+C to stop)")
+                try:
+                    if use_gprs:
+                        show_gprs_info(conn, wakeup=wakeup and first, callback_id=callback_id)
+                    else:
+                        f6_ok = show_all_status(conn, wakeup=wakeup and first, callback_id=callback_id, include_f6=include_f6)
+                        if first and not f6_ok:
+                            include_f6 = False
+                        first = False
+                except Exception as exc:
+                    print(f"\nConnection/read error: {exc} (retrying...)")
+
+            frame = buf.getvalue()
+            if is_tty:
+                lines = [f"{line}\033[K" for line in frame.splitlines()]
+                sys.stdout.write("\033[H" + "\n".join(lines) + "\n\033[J")
+            else:
+                sys.stdout.write(frame)
+            sys.stdout.flush()
+            time.sleep(max(interval, 0.1))
     finally:
-        exit_factory(ser, save=False, callback_id=callback_id)
+        if is_tty:
+            sys.stdout.write("\033[?25h")
+            sys.stdout.flush()
 
 
-def read_all_info(ser: serial.Serial, wakeup: bool = False, callback_id: bytes = b"") -> None:
-    """Read basic status, protection stats, single-register parameters, and SN."""
-    show_all_status(ser, wakeup=wakeup, callback_id=callback_id)
-    show_protect_stats(ser, wakeup=False, callback_id=callback_id)
-    read_single_params(ser, wakeup=False, callback_id=callback_id)
-    show_sn(ser, wakeup=False, callback_id=callback_id)
+def show_sn(conn: Any, wakeup: bool = False, callback_id: bytes = b"") -> None:
+    with factory_mode(conn, wakeup=wakeup, callback_id=callback_id):
+        r = send_and_recv(conn, make_cmd(0xA5, 0xA2, callback_id=callback_id), callback_id=callback_id)
+        if r and r[1] == 0x00 and r[2]:
+            sn_str = r[2][1 : 1 + r[2][0]].decode("ascii", errors="replace")
+            print(f"SN: {sn_str}")
+        else:
+            print(f"Read SN (0xA2) -> {format_status(r)}")
 
 
-def main():
-    parser = argparse.ArgumentParser(description="JBD BMS V19 Protocol CLI Tool")
-    parser.add_argument("-p", "--port", default=DEFAULT_PORT, help=f"Serial port (default: {DEFAULT_PORT})")
-    parser.add_argument("-b", "--baud", type=int, default=DEFAULT_BAUD, help=f"Baud rate (default: {DEFAULT_BAUD})")
-    parser.add_argument("--wakeup", action="store_true", help="Send 4-byte 0x00 wakeup + 100ms delay before first command")
-    parser.add_argument("--callback-id", type=str, help="Optional 4-byte hex callbackID (e.g. 11223344)")
+def read_all_info(conn: Any, wakeup: bool = False, callback_id: bytes = b"") -> None:
+    show_all_status(conn, wakeup=wakeup, callback_id=callback_id)
+    show_protect_stats(conn, wakeup=False, callback_id=callback_id)
+    read_single_params(conn, wakeup=False, callback_id=callback_id)
+    print()
+    show_sn(conn, wakeup=False, callback_id=callback_id)
 
-    # Basic & status reads
-    parser.add_argument("-a", "--read-all", action="store_true", help="Read all info (basic status, stats, params, SN)")
-    parser.add_argument("--read-gprs", action="store_true", help="Read GPRS comprehensive info (0x0F)")
-    parser.add_argument("--read-stats", action="store_true", help="Read protection statistics (0xAA)")
-    parser.add_argument("--read-res", action="store_true", help="Read cell internal resistance (0xF6)")
-    parser.add_argument("--read-mos-test", action="store_true", help="Read MOS test status (0x0C)")
 
-    # Parameters (single-reg & 0xF2/0xF3)
-    parser.add_argument("--read-params", action="store_true", help="Read protection/config parameters via single registers")
-    parser.add_argument("--read-reg", type=lambda x: int(x, 0), help="Read a single register in factory mode (e.g. 0x2A)")
-    parser.add_argument("--write-reg", nargs=2, metavar=("REG", "VAL"), help="Write uint16 to a single register in factory mode (e.g. 0x2A 3400)")
-    parser.add_argument("--set-cap", type=float, help="Set nominal capacity in Ah (register 0x10)")
-    parser.add_argument("--set-cycle-cap", type=float, help="Set cycle capacity in Ah (register 0x11)")
-    parser.add_argument("--read-f2", action="store_true", help="Read 0xF2 protection parameter block")
-    parser.add_argument("--read-f3", action="store_true", help="Read 0xF3 system parameter block")
-    parser.add_argument("--set-f2", nargs="+", metavar="KEY=VAL", help="Update 0xF2 fields (e.g. cell_ov_prot=3650)")
-    parser.add_argument("--set-f3", nargs="+", metavar="KEY=VAL", help="Update 0xF3 fields (e.g. nom_cap=110.0)")
+def run_write_cmd(conn: Any, reg: int, payload: bytes, label: str, wakeup: bool = False, callback_id: bytes = b"", timeout: float = 0.6) -> None:
+    r = send_and_recv(conn, make_cmd(0x5A, reg, payload, callback_id), timeout=timeout, wakeup=wakeup, callback_id=callback_id)
+    print(f"{label} -> {format_status(r)}")
 
-    # SN & Custom attributes
-    parser.add_argument("--read-sn", action="store_true", help="Read SN code (0xA2)")
-    parser.add_argument("--write-sn", type=str, help="Write SN code (0xA2, max 31 ASCII chars)")
-    parser.add_argument("--read-custom", action="store_true", help="Read 3 custom uint16 attributes (0xF0)")
-    parser.add_argument("--write-custom", nargs=3, type=lambda x: int(x, 0), metavar=("V1", "V2", "V3"), help="Write 3 custom uint16 attributes (0xF0)")
 
-    # Control & Test commands
-    parser.add_argument("--mos", choices=["on", "off", "chg-off", "dsg-off"], help="Control CHG/DSG MOS (0xE1)")
-    parser.add_argument("--mos-priority", choices=["user", "operator"], default="user", help="0xE1 priority: user (0x00) or operator (0xAA)")
-    parser.add_argument("--test-mos", choices=["chg", "dsg"], help="Run MOS test (0x0C)")
-    parser.add_argument("--force-balance", action="store_true", help="Enter force balance mode (0xF5)")
-    parser.add_argument("--test-edv", type=int, metavar="MINUTES", help="Run auto EDV test with rest time in minutes (0x0D)")
-    parser.add_argument("--find-car", choices=["on", "off"], help="Find vehicle buzzer control (0xF1)")
-    parser.add_argument("--clear-stats", action="store_true", help="Clear protection statistics (0x0B)")
-    parser.add_argument("--clear-alarm", action="store_true", help="Clear active alarms (0xE6)")
-    parser.add_argument("--reset-bms", action="store_true", help="Reset/reboot BMS (0x0E)")
-    parser.add_argument("--factory-reset", action="store_true", help="Restore factory default parameters (0x0A)")
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="JBD BMS V19 Protocol CLI Tool (Default: BLE via bleak, Fallback: UART)")
+    p.add_argument("-m", "--mac", default=None, help="BLE MAC address (auto-scans first matching BMS if omitted)")
+    p.add_argument("--adapter", default=DEFAULT_ADAPTER, help=f"Bluetooth adapter on Linux (default: {DEFAULT_ADAPTER})")
+    p.add_argument("--ble-password", type=str, default=None, help="BLE password for locked BMS (e.g. 000000 or 123456)")
+    p.add_argument("--ble-second-password", type=str, default=None, help="BLE secondary management password”， (0x18)")
+    p.add_argument("--retries", type=int, default=10, help="BLE connect retry limit (0 = infinite; -w always retries infinitely)")
+    p.add_argument("--scan", action="store_true", help="Scan for BLE JBD BMS devices and exit")
+    p.add_argument("--uart", action="store_true", help="Use UART serial mode instead of BLE")
+    p.add_argument("-p", "--port", default=None, help=f"UART serial port (implies --uart, default: {DEFAULT_PORT})")
+    p.add_argument("-b", "--baud", type=int, default=DEFAULT_BAUD, help=f"UART baud rate (default: {DEFAULT_BAUD})")
+    p.add_argument("--wakeup", action="store_true", help="Send 4-byte 0x00 wakeup + 100ms delay before first command")
+    p.add_argument("--callback-id", type=str, help="Optional 4-byte hex callbackID (e.g. 11223344)")
 
-    # Resistance & Timing commands
-    parser.add_argument("--write-res", type=str, help="Write cell internal resistance in mOhm, comma-separated (0xF6)")
-    parser.add_argument("--set-correct-time", type=int, metavar="MINUTES", help="Set static correction time in minutes (0xF7)")
-    parser.add_argument("--set-report-interval", nargs=3, type=int, metavar=("STATIC_S", "CHG_S", "DSG_S"), help="Set report intervals in seconds (0xF8)")
-    parser.add_argument("--set-chg-time", nargs=2, type=int, metavar=("DELAY_S", "DURATION_S"), help="Set charge time window in seconds (0xFA)")
-    parser.add_argument("--set-dsg-time", nargs=2, type=int, metavar=("ENABLE_0_1", "DAYS"), help="Set discharge time limit in days (0xFB)")
+    p.add_argument("-a", "--read-all", action="store_true", help="Read all info (basic status, stats, params, SN)")
+    p.add_argument("-w", "--watch", nargs="?", const=2.0, type=float, metavar="SEC", help="Continuously monitor status over persistent connection (default: 2.0s)")
+    p.add_argument("--read-gprs", action="store_true", help="Read GPRS comprehensive info (0x0F)")
+    p.add_argument("--read-stats", action="store_true", help="Read protection statistics (0xAA)")
+    p.add_argument("--read-res", action="store_true", help="Read cell internal resistance (0xF6)")
+    p.add_argument("--read-mos-test", action="store_true", help="Read MOS test status (0x0C)")
 
-    args = parser.parse_args()
+    p.add_argument("--read-params", action="store_true", help="Read protection/config parameters via single registers")
+    p.add_argument("--read-reg", type=lambda x: int(x, 0), help="Read a single register in factory mode (e.g. 0x2A)")
+    p.add_argument("--write-reg", nargs=2, metavar=("REG", "VAL"), help="Write uint16 to a single register in factory mode")
+    p.add_argument("--set-cap", type=float, help="Set nominal capacity in Ah (register 0x10)")
+    p.add_argument("--set-cycle-cap", type=float, help="Set cycle capacity in Ah (register 0x11)")
+    p.add_argument("--read-f2", action="store_true", help="Read 0xF2 protection parameter block")
+    p.add_argument("--read-f3", action="store_true", help="Read 0xF3 system parameter block")
+    p.add_argument("--set-f2", nargs="+", metavar="KEY=VAL", help="Update 0xF2 fields (e.g. cell_ov_prot=3650)")
+    p.add_argument("--set-f3", nargs="+", metavar="KEY=VAL", help="Update 0xF3 fields (e.g. nom_cap=110.0)")
+
+    p.add_argument("--read-sn", action="store_true", help="Read SN code (0xA2)")
+    p.add_argument("--write-sn", type=str, help="Write SN code (0xA2, max 31 ASCII chars)")
+    p.add_argument("--read-custom", action="store_true", help="Read 3 custom uint16 attributes (0xF0)")
+    p.add_argument("--write-custom", nargs=3, type=lambda x: int(x, 0), metavar=("V1", "V2", "V3"), help="Write 3 custom uint16 attributes (0xF0)")
+
+    p.add_argument("--mos", choices=["on", "off", "chg-off", "dsg-off"], help="Control CHG/DSG MOS (0xE1)")
+    p.add_argument("--mos-priority", choices=["user", "operator"], default="user", help="0xE1 priority: user (0x00) or operator (0xAA)")
+    p.add_argument("--test-mos", choices=["chg", "dsg"], help="Run MOS test (0x0C)")
+    p.add_argument("--force-balance", action="store_true", help="Enter force balance mode (0xF5)")
+    p.add_argument("--test-edv", type=int, metavar="MINUTES", help="Run auto EDV test with rest time in minutes (0x0D)")
+    p.add_argument("--find-car", choices=["on", "off"], help="Find vehicle buzzer control (0xF1)")
+    p.add_argument("--clear-stats", action="store_true", help="Clear protection statistics (0x0B)")
+    p.add_argument("--clear-alarm", action="store_true", help="Clear active alarms (0xE6)")
+    p.add_argument("--reset-bms", action="store_true", help="Reset/reboot BMS (0x0E)")
+    p.add_argument("--factory-reset", action="store_true", help="Restore factory default parameters (0x0A)")
+
+    p.add_argument("--write-res", type=str, help="Write cell internal resistance in mOhm, comma-separated (0xF6)")
+    p.add_argument("--set-correct-time", type=int, metavar="MINUTES", help="Set static correction time in minutes (0xF7)")
+    p.add_argument("--set-report-interval", nargs=3, type=int, metavar=("STATIC_S", "CHG_S", "DSG_S"), help="Set report intervals in seconds (0xF8)")
+    p.add_argument("--set-chg-time", nargs=2, type=int, metavar=("DELAY_S", "DURATION_S"), help="Set charge time window in seconds (0xFA)")
+    p.add_argument("--set-dsg-time", nargs=2, type=int, metavar=("ENABLE_0_1", "DAYS"), help="Set discharge time limit in days (0xFB)")
+    return p
+
+
+def main() -> None:
+    args = build_parser().parse_args()
+    if args.scan:
+        devices = scan_ble_devices(adapter=args.adapter)
+        if not devices:
+            print("No JBD/xiaoxiang BLE BMS devices found.")
+        else:
+            for addr, name, rssi in devices:
+                print(f"{addr}  {name:<24}  {f'RSSI={rssi}dBm' if rssi is not None else ''}".rstrip())
+        return
+
     cb_id = bytes.fromhex(args.callback_id) if args.callback_id else b""
     if cb_id and len(cb_id) != 4:
         print("Error: --callback-id must be 4 bytes (8 hex chars).")
         sys.exit(1)
 
-    with serial.Serial(args.port, args.baud, timeout=0.5) as ser:
-        did_action = False
-        wk = args.wakeup
+    connect_retries = 0 if args.watch is not None else args.retries
+    transport = (
+        SerialTransport(args.port or DEFAULT_PORT, args.baud)
+        if (args.uart or args.port is not None)
+        else BleakBleTransport(
+            args.mac,
+            adapter=args.adapter,
+            connect_retries=connect_retries,
+            password=args.ble_password,
+            second_password=args.ble_second_password,
+        )
+    )
 
-        if args.set_cap is not None or args.set_cycle_cap is not None:
-            did_action = True
-            if not enter_factory(ser, wakeup=wk, callback_id=cb_id):
-                print("Failed to enter factory mode.")
-                sys.exit(1)
-            try:
-                if args.set_cap is not None:
-                    raw = int(round(args.set_cap * 100))
-                    r = send_and_recv(ser, make_cmd(0x5A, 0x10, struct.pack(">H", raw), cb_id), callback_id=cb_id)
-                    print(f"Set nominal capacity {args.set_cap} Ah -> {format_status(r)}")
-                if args.set_cycle_cap is not None:
-                    raw = int(round(args.set_cycle_cap * 100))
-                    r = send_and_recv(ser, make_cmd(0x5A, 0x11, struct.pack(">H", raw), cb_id), callback_id=cb_id)
-                    print(f"Set cycle capacity {args.set_cycle_cap} Ah -> {format_status(r)}")
-            finally:
-                print("Exit factory & save ->", "OK" if exit_factory(ser, save=True, callback_id=cb_id) else "FAIL")
+    try:
+        with transport as conn:
+            did_action = False
+            wk = args.wakeup
 
-        if args.read_reg is not None:
-            did_action = True
-            if not enter_factory(ser, wakeup=wk, callback_id=cb_id):
-                print("Failed to enter factory mode.")
-                sys.exit(1)
-            try:
-                r = send_and_recv(ser, make_cmd(0xA5, args.read_reg, callback_id=cb_id), callback_id=cb_id)
+            if args.watch is not None:
+                watch_status(conn, args.watch, use_gprs=args.read_gprs, wakeup=wk, callback_id=cb_id)
+                return
+
+            if args.set_cap is not None or args.set_cycle_cap is not None:
+                did_action = True
+                save_flag = [True]
+                with factory_mode(conn, save_flag=save_flag, wakeup=wk, callback_id=cb_id):
+                    if args.set_cap is not None:
+                        r = send_and_recv(conn, make_cmd(0x5A, 0x10, struct.pack(">H", int(round(args.set_cap * 100))), cb_id), callback_id=cb_id)
+                        print(f"Set nominal capacity {args.set_cap} Ah -> {format_status(r)}")
+                    if args.set_cycle_cap is not None:
+                        r = send_and_recv(conn, make_cmd(0x5A, 0x11, struct.pack(">H", int(round(args.set_cycle_cap * 100))), cb_id), callback_id=cb_id)
+                        print(f"Set cycle capacity {args.set_cycle_cap} Ah -> {format_status(r)}")
+
+            if args.read_reg is not None:
+                did_action = True
+                with factory_mode(conn, wakeup=wk, callback_id=cb_id):
+                    r = send_and_recv(conn, make_cmd(0xA5, args.read_reg, callback_id=cb_id), callback_id=cb_id)
+                    if r and r[1] == 0x00:
+                        u16 = struct.unpack(">H", r[2][:2])[0] if len(r[2]) >= 2 else None
+                        print(f"Reg 0x{args.read_reg:02X}: hex={r[2].hex()} u16={u16}")
+                    else:
+                        print(f"Read reg 0x{args.read_reg:02X} -> {format_status(r)}")
+
+            if args.write_reg is not None:
+                did_action = True
+                reg, val = int(args.write_reg[0], 0), int(args.write_reg[1], 0)
+                save_flag = [False]
+                with factory_mode(conn, save_flag=save_flag, wakeup=wk, callback_id=cb_id):
+                    r = send_and_recv(conn, make_cmd(0x5A, reg, struct.pack(">H", val), cb_id), callback_id=cb_id)
+                    print(f"Write reg 0x{reg:02X} = 0x{val:04X} ({val}) -> {format_status(r)}")
+                    save_flag[0] = bool(r and r[1] == 0x00)
+
+            if args.read_all:
+                did_action = True
+                read_all_info(conn, wakeup=wk, callback_id=cb_id)
+            if args.read_params:
+                did_action = True
+                read_single_params(conn, wakeup=wk, callback_id=cb_id)
+            if args.read_f2:
+                did_action = True
+                show_param_block(conn, 0xF2, F2_FIELDS, 53, "Protection Parameters", wakeup=wk, callback_id=cb_id)
+            if args.read_f3:
+                did_action = True
+                show_param_block(conn, 0xF3, F3_FIELDS, 52, "System Parameters", wakeup=wk, callback_id=cb_id)
+            if args.set_f2:
+                did_action = True
+                write_param_block(conn, 0xF2, F2_FIELDS, 53, args.set_f2, wakeup=wk, callback_id=cb_id)
+            if args.set_f3:
+                did_action = True
+                write_param_block(conn, 0xF3, F3_FIELDS, 52, args.set_f3, wakeup=wk, callback_id=cb_id)
+            if args.read_gprs:
+                did_action = True
+                show_gprs_info(conn, wakeup=wk, callback_id=cb_id)
+            if args.read_stats:
+                did_action = True
+                show_protect_stats(conn, wakeup=wk, callback_id=cb_id)
+
+            if args.read_res:
+                did_action = True
+                r = send_and_recv(conn, make_cmd(0xA5, 0xF6, callback_id=cb_id), timeout=1.0, wakeup=wk, callback_id=cb_id)
                 if r and r[1] == 0x00:
-                    u16 = struct.unpack(">H", r[2][:2])[0] if len(r[2]) >= 2 else None
-                    print(f"Reg 0x{args.read_reg:02X}: hex={r[2].hex()} u16={u16}")
+                    vals = [struct.unpack(">h", r[2][i : i + 2])[0] / 10.0 for i in range(0, len(r[2]), 2)]
+                    print("Internal resistance (0xF6):", " | ".join(f"C{i+1}: {v:.1f}mOhm" for i, v in enumerate(vals)))
                 else:
-                    print(f"Read reg 0x{args.read_reg:02X} -> {format_status(r)}")
-            finally:
-                exit_factory(ser, save=False, callback_id=cb_id)
+                    print(f"Read 0xF6 -> {format_status(r)}")
 
-        if args.write_reg is not None:
-            did_action = True
-            reg = int(args.write_reg[0], 0)
-            val = int(args.write_reg[1], 0)
-            if not enter_factory(ser, wakeup=wk, callback_id=cb_id):
-                print("Failed to enter factory mode.")
-                sys.exit(1)
-            saved = False
-            try:
-                r = send_and_recv(ser, make_cmd(0x5A, reg, struct.pack(">H", val), cb_id), callback_id=cb_id)
-                print(f"Write reg 0x{reg:02X} = 0x{val:04X} ({val}) -> {format_status(r)}")
-                saved = bool(r and r[1] == 0x00)
-            finally:
-                print(f"Exit factory (save={saved}) ->", "OK" if exit_factory(ser, save=saved, callback_id=cb_id) else "FAIL")
+            if args.write_res is not None:
+                did_action = True
+                vals_mohm = [float(x.strip()) for x in args.write_res.split(",") if x.strip()]
+                payload = b"".join(struct.pack(">h", int(round(v * 10))) for v in (vals_mohm + [0.0] * 30)[:30])
+                run_write_cmd(conn, 0xF6, payload, "Write internal resistance (0xF6)", wk, cb_id, timeout=1.0)
 
-        if args.read_all:
-            did_action = True
-            read_all_info(ser, wakeup=wk, callback_id=cb_id)
-
-        if args.read_params:
-            did_action = True
-            read_single_params(ser, wakeup=wk, callback_id=cb_id)
-
-        if args.read_f2:
-            did_action = True
-            show_f2_params(ser, wakeup=wk, callback_id=cb_id)
-
-        if args.read_f3:
-            did_action = True
-            show_f3_params(ser, wakeup=wk, callback_id=cb_id)
-
-        if args.set_f2:
-            did_action = True
-            write_param_block(ser, 0xF2, F2_FIELDS, 53, args.set_f2, wakeup=wk, callback_id=cb_id)
-
-        if args.set_f3:
-            did_action = True
-            write_param_block(ser, 0xF3, F3_FIELDS, 52, args.set_f3, wakeup=wk, callback_id=cb_id)
-
-        if args.read_gprs:
-            did_action = True
-            show_gprs_info(ser, wakeup=wk, callback_id=cb_id)
-
-        if args.read_stats:
-            did_action = True
-            show_protect_stats(ser, wakeup=wk, callback_id=cb_id)
-
-        if args.read_res:
-            did_action = True
-            r = send_and_recv(ser, make_cmd(0xA5, 0xF6, callback_id=cb_id), timeout=1.0, wakeup=wk, callback_id=cb_id)
-            if r and r[1] == 0x00:
-                vals = [struct.unpack(">h", r[2][i : i + 2])[0] / 10.0 for i in range(0, len(r[2]), 2)]
-                print("Internal resistance (0xF6):", " | ".join(f"C{i+1}: {v:.1f}mOhm" for i, v in enumerate(vals)))
-            else:
-                print(f"Read 0xF6 -> {format_status(r)}")
-
-        if args.write_res is not None:
-            did_action = True
-            vals_mohm = [float(x.strip()) for x in args.write_res.split(",") if x.strip()]
-            padded = (vals_mohm + [0.0] * 30)[:30]
-            payload = b"".join(struct.pack(">h", int(round(v * 10))) for v in padded)
-            r = send_and_recv(ser, make_cmd(0x5A, 0xF6, payload, cb_id), timeout=1.0, wakeup=wk, callback_id=cb_id)
-            print(f"Write internal resistance (0xF6) -> {format_status(r)}")
-
-        if args.read_mos_test:
-            did_action = True
-            r = send_and_recv(ser, make_cmd(0xA5, 0x0C, callback_id=cb_id), wakeup=wk, callback_id=cb_id)
-            if r and r[1] == 0x00 and len(r[2]) >= 2:
-                dsg_s = MOS_TEST_STATES.get(r[2][0], f"Unknown({r[2][0]})")
-                chg_s = MOS_TEST_STATES.get(r[2][1], f"Unknown({r[2][1]})")
-                print(f"MOS Test Status (0x0C): DSG={dsg_s} | CHG={chg_s}")
-            else:
-                print(f"Read MOS test status (0x0C) -> {format_status(r)}")
-
-        if args.test_mos:
-            did_action = True
-            code = 0x01 if args.test_mos == "chg" else 0x02
-            r = send_and_recv(ser, make_cmd(0x5A, 0x0C, bytes([0x00, code]), cb_id), wakeup=wk, callback_id=cb_id)
-            print(f"Test MOS ({args.test_mos}, 0x0C) -> {format_status(r)}")
-
-        if args.force_balance:
-            did_action = True
-            r = send_and_recv(ser, make_cmd(0x5A, 0xF5, b"\x00\x01", cb_id), wakeup=wk, callback_id=cb_id)
-            print(f"Force balance mode (0xF5) -> {format_status(r)}")
-
-        if args.test_edv is not None:
-            did_action = True
-            r = send_and_recv(ser, make_cmd(0x5A, 0x0D, struct.pack(">H", args.test_edv), cb_id), wakeup=wk, callback_id=cb_id)
-            print(f"Auto EDV test ({args.test_edv} min, 0x0D) -> {format_status(r)}")
-
-        if args.read_sn:
-            did_action = True
-            if not enter_factory(ser, wakeup=wk, callback_id=cb_id):
-                print("Failed to enter factory mode.")
-                sys.exit(1)
-            try:
-                r = send_and_recv(ser, make_cmd(0xA5, 0xA2, callback_id=cb_id), callback_id=cb_id)
-                if r and r[1] == 0x00 and r[2]:
-                    sn_len = r[2][0]
-                    print("SN:", r[2][1 : 1 + sn_len].decode("ascii", errors="replace"))
+            if args.read_mos_test:
+                did_action = True
+                r = send_and_recv(conn, make_cmd(0xA5, 0x0C, callback_id=cb_id), wakeup=wk, callback_id=cb_id)
+                if r and r[1] == 0x00 and len(r[2]) >= 2:
+                    print(f"MOS Test Status (0x0C): DSG={MOS_TEST_STATES.get(r[2][0], r[2][0])} | CHG={MOS_TEST_STATES.get(r[2][1], r[2][1])}")
                 else:
-                    print(f"Read SN (0xA2) -> {format_status(r)}")
-            finally:
-                exit_factory(ser, save=False, callback_id=cb_id)
+                    print(f"Read MOS test status (0x0C) -> {format_status(r)}")
 
-        if args.write_sn is not None:
-            did_action = True
-            sn_bytes = args.write_sn.encode("ascii")[:31]
-            if not enter_factory(ser, wakeup=wk, callback_id=cb_id):
-                print("Failed to enter factory mode.")
-                sys.exit(1)
-            try:
-                r = send_and_recv(ser, make_cmd(0x5A, 0xA2, bytes([len(sn_bytes)]) + sn_bytes, cb_id), callback_id=cb_id)
-                print(f"Write SN (0xA2) -> {format_status(r)}")
-            finally:
-                exit_factory(ser, save=True, callback_id=cb_id)
+            if args.read_sn:
+                did_action = True
+                show_sn(conn, wakeup=wk, callback_id=cb_id)
 
-        if args.read_custom:
-            did_action = True
-            r = send_and_recv(ser, make_cmd(0xA5, 0xF0, callback_id=cb_id), wakeup=wk, callback_id=cb_id)
-            if r and r[1] == 0x00 and len(r[2]) >= 6:
-                vals = struct.unpack(">HHH", r[2][:6])
-                print(f"Custom attrs (0xF0): {vals[0]} (0x{vals[0]:04X}), {vals[1]} (0x{vals[1]:04X}), {vals[2]} (0x{vals[2]:04X})")
-            else:
-                print(f"Read custom attrs (0xF0) -> {format_status(r)}")
+            if args.write_sn is not None:
+                did_action = True
+                sn_bytes = args.write_sn.encode("ascii")[:31]
+                save_flag = [True]
+                with factory_mode(conn, save_flag=save_flag, wakeup=wk, callback_id=cb_id):
+                    r = send_and_recv(conn, make_cmd(0x5A, 0xA2, bytes([len(sn_bytes)]) + sn_bytes, cb_id), callback_id=cb_id)
+                    print(f"Write SN (0xA2) -> {format_status(r)}")
 
-        if args.write_custom is not None:
-            did_action = True
-            payload = struct.pack(">HHH", *args.write_custom)
-            r = send_and_recv(ser, make_cmd(0x5A, 0xF0, payload, cb_id), wakeup=wk, callback_id=cb_id)
-            print(f"Write custom attrs (0xF0) -> {format_status(r)}")
+            if args.read_custom:
+                did_action = True
+                r = send_and_recv(conn, make_cmd(0xA5, 0xF0, callback_id=cb_id), wakeup=wk, callback_id=cb_id)
+                if r and r[1] == 0x00 and len(r[2]) >= 6:
+                    v = struct.unpack(">HHH", r[2][:6])
+                    print(f"Custom attrs (0xF0): {v[0]} (0x{v[0]:04X}), {v[1]} (0x{v[1]:04X}), {v[2]} (0x{v[2]:04X})")
+                else:
+                    print(f"Read custom attrs (0xF0) -> {format_status(r)}")
 
-        if args.mos:
-            did_action = True
-            mos_map = {"on": 0x00, "chg-off": 0x01, "dsg-off": 0x02, "off": 0x03}
-            prio = 0xAA if args.mos_priority == "operator" else 0x00
-            r = send_and_recv(ser, make_cmd(0x5A, 0xE1, bytes([prio, mos_map[args.mos]]), cb_id), wakeup=wk, callback_id=cb_id)
-            print(f"MOS control ({args.mos}, priority={args.mos_priority}) -> {format_status(r)}")
+            # Simple one-shot write commands
+            if args.write_custom is not None:
+                did_action = True
+                run_write_cmd(conn, 0xF0, struct.pack(">HHH", *args.write_custom), "Write custom attrs (0xF0)", wk, cb_id)
+            if args.mos:
+                did_action = True
+                mos_map = {"on": 0x00, "chg-off": 0x01, "dsg-off": 0x02, "off": 0x03}
+                prio = 0xAA if args.mos_priority == "operator" else 0x00
+                run_write_cmd(conn, 0xE1, bytes([prio, mos_map[args.mos]]), f"MOS control ({args.mos}, priority={args.mos_priority})", wk, cb_id)
+            if args.test_mos:
+                did_action = True
+                run_write_cmd(conn, 0x0C, bytes([0x00, 0x01 if args.test_mos == "chg" else 0x02]), f"Test MOS ({args.test_mos}, 0x0C)", wk, cb_id)
+            if args.force_balance:
+                did_action = True
+                run_write_cmd(conn, 0xF5, b"\x00\x01", "Force balance mode (0xF5)", wk, cb_id)
+            if args.test_edv is not None:
+                did_action = True
+                run_write_cmd(conn, 0x0D, struct.pack(">H", args.test_edv), f"Auto EDV test ({args.test_edv} min, 0x0D)", wk, cb_id)
+            if args.find_car:
+                did_action = True
+                run_write_cmd(conn, 0xF1, bytes([0x18, 0x01 if args.find_car == "on" else 0x00]), f"Find car ({args.find_car}, 0xF1)", wk, cb_id)
+            if args.clear_stats:
+                did_action = True
+                run_write_cmd(conn, 0x0B, b"\x18\x81", "Clear protection stats (0x0B)", wk, cb_id)
+            if args.clear_alarm:
+                did_action = True
+                run_write_cmd(conn, 0xE6, b"\x18\x81", "Clear alarms (0xE6)", wk, cb_id)
+            if args.reset_bms:
+                did_action = True
+                run_write_cmd(conn, 0x0E, b"\x81\x18", "Reset BMS (0x0E)", wk, cb_id)
+            if args.factory_reset:
+                did_action = True
+                run_write_cmd(conn, 0x0A, b"\x18\x81", "Factory reset (0x0A)", wk, cb_id)
+            if args.set_correct_time is not None:
+                did_action = True
+                run_write_cmd(conn, 0xF7, struct.pack(">H", args.set_correct_time), f"Set correction time ({args.set_correct_time} min, 0xF7)", wk, cb_id)
+            if args.set_report_interval is not None:
+                did_action = True
+                run_write_cmd(conn, 0xF8, struct.pack(">HHH", *args.set_report_interval), f"Set report intervals {args.set_report_interval} s (0xF8)", wk, cb_id)
+            if args.set_chg_time is not None:
+                did_action = True
+                run_write_cmd(conn, 0xFA, struct.pack(">HH", *args.set_chg_time), f"Set charge time window {args.set_chg_time} s (0xFA)", wk, cb_id)
+            if args.set_dsg_time is not None:
+                did_action = True
+                run_write_cmd(conn, 0xFB, struct.pack(">BH", *args.set_dsg_time), f"Set discharge time limit {args.set_dsg_time} (0xFB)", wk, cb_id)
 
-        if args.find_car:
-            did_action = True
-            val = 0x01 if args.find_car == "on" else 0x00
-            r = send_and_recv(ser, make_cmd(0x5A, 0xF1, bytes([0x18, val]), cb_id), wakeup=wk, callback_id=cb_id)
-            print(f"Find car ({args.find_car}, 0xF1) -> {format_status(r)}")
-
-        if args.clear_stats:
-            did_action = True
-            r = send_and_recv(ser, make_cmd(0x5A, 0x0B, b"\x18\x81", cb_id), wakeup=wk, callback_id=cb_id)
-            print(f"Clear protection stats (0x0B) -> {format_status(r)}")
-
-        if args.clear_alarm:
-            did_action = True
-            r = send_and_recv(ser, make_cmd(0x5A, 0xE6, b"\x18\x81", cb_id), wakeup=wk, callback_id=cb_id)
-            print(f"Clear alarms (0xE6) -> {format_status(r)}")
-
-        if args.reset_bms:
-            did_action = True
-            r = send_and_recv(ser, make_cmd(0x5A, 0x0E, b"\x81\x18", cb_id), wakeup=wk, callback_id=cb_id)
-            print(f"Reset BMS (0x0E) -> {format_status(r)}")
-
-        if args.factory_reset:
-            did_action = True
-            r = send_and_recv(ser, make_cmd(0x5A, 0x0A, b"\x18\x81", cb_id), wakeup=wk, callback_id=cb_id)
-            print(f"Factory reset (0x0A) -> {format_status(r)}")
-
-        if args.set_correct_time is not None:
-            did_action = True
-            r = send_and_recv(ser, make_cmd(0x5A, 0xF7, struct.pack(">H", args.set_correct_time), cb_id), wakeup=wk, callback_id=cb_id)
-            print(f"Set correction time ({args.set_correct_time} min, 0xF7) -> {format_status(r)}")
-
-        if args.set_report_interval is not None:
-            did_action = True
-            payload = struct.pack(">HHH", *args.set_report_interval)
-            r = send_and_recv(ser, make_cmd(0x5A, 0xF8, payload, cb_id), wakeup=wk, callback_id=cb_id)
-            print(f"Set report intervals {args.set_report_interval} s (0xF8) -> {format_status(r)}")
-
-        if args.set_chg_time is not None:
-            did_action = True
-            payload = struct.pack(">HH", *args.set_chg_time)
-            r = send_and_recv(ser, make_cmd(0x5A, 0xFA, payload, cb_id), wakeup=wk, callback_id=cb_id)
-            print(f"Set charge time window {args.set_chg_time} s (0xFA) -> {format_status(r)}")
-
-        if args.set_dsg_time is not None:
-            did_action = True
-            en, days = args.set_dsg_time
-            payload = struct.pack(">BH", en, days)
-            r = send_and_recv(ser, make_cmd(0x5A, 0xFB, payload, cb_id), wakeup=wk, callback_id=cb_id)
-            print(f"Set discharge time limit (en={en}, days={days}, 0xFB) -> {format_status(r)}")
-
-        if not did_action:
-            show_all_status(ser, wakeup=wk, callback_id=cb_id)
+            if not did_action:
+                show_all_status(conn, wakeup=wk, callback_id=cb_id)
+    except KeyboardInterrupt:
+        print("\nStopped.")
 
 
 if __name__ == "__main__":
