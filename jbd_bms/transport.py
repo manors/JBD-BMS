@@ -83,7 +83,7 @@ def _is_jbd_ble_device(device: Any, adv: Any = None) -> bool:
     return BLE_SVC_UUID in uuids or any(k in name for k in ("xiaoxiang", "jbd", "bms"))
 
 
-def scan_ble_devices(adapter: str = DEFAULT_ADAPTER, duration: float = 5.0) -> List[Tuple[str, str, Optional[int]]]:
+def scan_ble_devices(adapter: str = DEFAULT_ADAPTER, duration: float = 8.0) -> List[Tuple[str, str, Optional[int]]]:
     """Scan for JBD/xiaoxiang BLE BMS devices using bleak."""
     _, BleakScanner = _get_bleak()
 
@@ -106,7 +106,7 @@ class BleakBleTransport:
         self,
         mac: Optional[str] = None,
         adapter: str = DEFAULT_ADAPTER,
-        scan_timeout: float = 5.0,
+        scan_timeout: float = 10.0,
         connect_retries: int = 10,
         appkey: str = DEFAULT_APPKEY,
         password: Optional[str] = None,
@@ -277,9 +277,8 @@ class BleakBleTransport:
                         self.selected_device = (dev.address, dev.name or "")
                         print(f"Auto-connected BLE BMS: {dev.address} ({dev.name or 'Unknown'})", file=sys.stderr)
                     need_scan = False
-                    await asyncio.sleep(0.5)
 
-                client = self.BleakClient(target, timeout=12.0, **kw)
+                client = self.BleakClient(target, timeout=15.0, **kw)
                 try:
                     await client.connect()
                     await client.start_notify(BLE_RX_UUID, self._on_notify)
@@ -296,11 +295,11 @@ class BleakBleTransport:
             except PermissionError:
                 raise
             except Exception as exc:
-                if "not found" in str(exc).lower() or "no matching" in str(exc).lower():
+                if self.mac is None and ("not found" in str(exc).lower() or "no matching" in str(exc).lower()):
                     need_scan = True
                 if self.connect_retries != 0 and attempt >= self.connect_retries:
                     raise
-                delay = min(1.0 + attempt * 0.5, 5.0)
+                delay = min(0.3 * attempt, 1.5)
                 print(f"BLE connect attempt {attempt} failed ({exc}), retrying in {delay:.1f}s...", file=sys.stderr)
                 await asyncio.sleep(delay)
 
