@@ -183,36 +183,39 @@ def show_all_status(
 def watch_status(
     conn: Any, interval: float, use_gprs: bool = False, wakeup: bool = False, callback_id: bytes = b""
 ) -> None:
-    """Continuously refresh status over a single persistent connection without flicker."""
+    """Stream the first frame immediately, then double-buffer refreshes on TTY without flicker."""
     is_tty = sys.stdout.isatty()
     include_f6 = True
     first = True
+
+    def _render_once(is_first: bool) -> None:
+        nonlocal include_f6
+        print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Refresh every {interval}s (Ctrl+C to stop)", flush=is_first)
+        try:
+            if use_gprs:
+                show_gprs_info(conn, wakeup=wakeup and is_first, callback_id=callback_id)
+            else:
+                f6_ok = show_all_status(conn, wakeup=wakeup and is_first, callback_id=callback_id, include_f6=include_f6)
+                if is_first and not f6_ok:
+                    include_f6 = False
+        except Exception as exc:
+            print(f"\nConnection/read error: {exc} (retrying...)", flush=is_first)
+
     if is_tty:
-        sys.stdout.write("\033[?25l\033[2J")
+        sys.stdout.write("\033[?25l\033[2J\033[H")
         sys.stdout.flush()
     try:
         while True:
-            buf = io.StringIO()
-            with redirect_stdout(buf):
-                print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Refresh every {interval}s (Ctrl+C to stop)")
-                try:
-                    if use_gprs:
-                        show_gprs_info(conn, wakeup=wakeup and first, callback_id=callback_id)
-                    else:
-                        f6_ok = show_all_status(conn, wakeup=wakeup and first, callback_id=callback_id, include_f6=include_f6)
-                        if first and not f6_ok:
-                            include_f6 = False
-                        first = False
-                except Exception as exc:
-                    print(f"\nConnection/read error: {exc} (retrying...)")
-
-            frame = buf.getvalue()
-            if is_tty:
-                lines = [f"{line}\033[K" for line in frame.splitlines()]
-                sys.stdout.write("\033[H" + "\n".join(lines) + "\n\033[J")
+            if first or not is_tty:
+                _render_once(first)
+                first = False
             else:
-                sys.stdout.write(frame)
-            sys.stdout.flush()
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    _render_once(False)
+                lines = [f"{line}\033[K" for line in buf.getvalue().splitlines()]
+                sys.stdout.write("\033[H" + "\n".join(lines) + "\n\033[J")
+                sys.stdout.flush()
             time.sleep(max(interval, 0.1))
     finally:
         if is_tty:
