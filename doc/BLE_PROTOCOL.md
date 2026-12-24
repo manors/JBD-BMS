@@ -1,6 +1,6 @@
 # JBD / Xiaoxiang BMS Undocumented BLE & Legacy Register Protocol
 
-This document records protocol details **missing from the official [嘉佰达软件板通用协议20220509.pdf](../ref/嘉佰达软件板通用协议20220509.pdf) (V19)**, obtained through reverse-engineering official APKs (`xiaoxiang.apk`, `JBDBMS_v2.1.3.apk`, `jbdbms-b-t215.02051613.apk`) and hardware verification on `04S080L4S80A` (FW `V2.0`) with `xiaoxiang BMS V9.0` BLE module.
+This document records protocol details **missing from the official [JBD_General_Protocol_V19_20220509.pdf](JBD_General_Protocol_V19_20220509.pdf) (V19)**, obtained through reverse-engineering official APKs (`xiaoxiang.apk`, `JBDBMS_v2.1.3.apk`, `jbdbms-b-t215.02051613.apk`) and hardware verification on `04S080L4S80A` (FW `V2.0`) with `xiaoxiang BMS V9.0` BLE module.
 
 ---
 

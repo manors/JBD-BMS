@@ -9,7 +9,7 @@
 A cross-platform Python CLI tool for reading, monitoring, and configuring **JBD (Jiabaida / Xiaoxiang)** Smart Lithium BMS boards over **BLE (`bleak`, default)** or **UART/RS485 TTL (`pyserial`, fallback)**.
 
 ### Beyond the Official Protocol Documentation
-This project is built upon [嘉佰达软件板通用协议20220509.pdf](ref/嘉佰达软件板通用协议20220509.pdf) (V19), **and goes well beyond what is documented in the official PDF**:
+This project is built upon [JBD_General_Protocol_V19_20220509.pdf](doc/JBD_General_Protocol_V19_20220509.pdf) (V19), **and goes well beyond what is documented in the official PDF**:
 - **Full V19 + Legacy `V2.0` Support**: Implements all V19 commands (`0x03`–`0x05`, `0x0A`–`0x0F`, `0xAA`, `0xA2`, `0xE1` priority, `0xE6`, `0xF0`–`0xFB`, `callbackID`, wakeup) **plus** the undocumented legacy single-register EEPROM map (`0x10`–`0x3F`, verified on `04S080L4S80A` FW `V2.0`).
 - **Cross-Platform BLE (`bleak`)**: Auto-discovers nearby JBD/Xiaoxiang BMS devices without hardcoding MAC addresses, handles weak-signal retries/reconnects, and reads live LE RSSI via `btmgmt` on Linux (gracefully falling back on Windows/macOS).
 - **Flicker-Free Live Monitor (`-w`)**: Double-buffered `watch`-style terminal refresh over a single persistent connection with infinite auto-reconnect.
@@ -26,7 +26,10 @@ Reverse-engineering the official Xiaoxiang/JBDBMS apps (`xiaoxiang.apk`, `JBDBMS
 ### Quick Start
 
 ```bash
-pip install bleak pyserial
+# Auto-install dependencies (cross-platform)
+python3 install_deps.py
+# Or on Linux/macOS: ./install_deps.sh
+# Or manually: pip install -r requirements.txt
 
 # Auto-scan & read basic status over BLE
 python3 jbd_bms.py
@@ -55,7 +58,7 @@ python3 jbd_bms.py --uart -p /dev/ttyACM0 -a
 基于 Python 的**嘉佰达（JBD / 小象）锂电保护板**命令行工具，默认通过 **蓝牙 BLE（`bleak`）** 连接，保留 **UART/RS485 串口（`pyserial`）** 作为备用模式。
 
 ### 基于协议文档，并超越协议文档
-本项目以 [嘉佰达软件板通用协议20220509.pdf](ref/嘉佰达软件板通用协议20220509.pdf)（V19）为基础，同时补齐了官方文档缺失的大量实战能力（详见 [doc/BLE_PROTOCOL.md](doc/BLE_PROTOCOL.md)）：
+本项目以 [JBD_General_Protocol_V19_20220509.pdf](doc/JBD_General_Protocol_V19_20220509.pdf)（V19）为基础，同时补齐了官方文档缺失的大量实战能力（详见 [doc/BLE_PROTOCOL.md](doc/BLE_PROTOCOL.md)）：
 - **兼容新旧固件**：完整实现 V19 全部指令（`0x03`–`0x05`、`0x0A`–`0x0F`、`0xAA`、`0xA2`、`0xE1` 优先级、`0xE6`、`0xF0`–`0xFB`、`callbackID`、唤醒前导），并补充了 V19 文档未收录的经典单寄存器参数表（`0x10`–`0x3F`，已在 `04S080L4S80A` FW `V2.0` 实机验证）。
 - **跨平台蓝牙与弱信号容错**：默认自动扫描并连接第一台符合条件的保护板（无需硬编码 MAC），支持断线/弱信号自动重试与无限重连；Linux 下通过 `btmgmt` 实时刷新链路 RSSI，Windows/macOS 下自动平滑回退。
 - **无闪烁持续监控（`-w`）**：基于单次长连接 + 双缓冲原地覆写刷新，无清屏闪烁。
@@ -72,7 +75,10 @@ python3 jbd_bms.py --uart -p /dev/ttyACM0 -a
 ### 常用命令示例
 
 ```bash
-pip install bleak pyserial
+# 一键自动安装依赖（跨平台）
+python3 install_deps.py
+# 或 Linux/macOS: ./install_deps.sh
+# 或手动安装: pip install -r requirements.txt
 
 # 默认蓝牙自动扫描并读取基本信息
 python3 jbd_bms.py
