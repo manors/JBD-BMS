@@ -1,0 +1,48 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+      - "[0-9]*.[0-9]*.[0-9]*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate syntax and JSON files
+        run: |
+          python3 -m py_compile cli/jbd-cli cli/install_deps.py common/*.py custom_components/jbd_bms/*.py
+          python3 -c '
+          import glob, json
+          for path in ["hacs.json", *glob.glob("custom_components/jbd_bms/**/*.json", recursive=True)]:
+              with open(path, encoding="utf-8") as f:
+                  json.load(f)
+              print("Validated:", path)
+          '
+
+      - name: Package release assets
+        run: |
+          mkdir -p dist
+          TAG="${GITHUB_REF_NAME}"
+          (cd custom_components/jbd_bms && zip -r "../../dist/jbd_bms-ha-${TAG}.zip" .)
+          tar -czf "dist/jbd_bms-cli-${TAG}.tar.gz" cli common doc README.md LICENSE
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/jbd_bms-ha-*.zip
+            dist/jbd_bms-cli-*.tar.gz
