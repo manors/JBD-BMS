@@ -1,0 +1,57 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Add JBD BMS",
+        "description": "Select a discovered JBD BMS or enter its Bluetooth MAC address.",
+        "data": {
+          "mac": "Bluetooth MAC Address",
+          "scan_interval": "Refresh Interval (seconds)",
+          "connection_mode": "Connection Mode",
+          "appkey": "BLE AppKey",
+          "password": "1st-Level Password (optional, needed for SN)"
+        }
+      },
+      "bluetooth_confirm": {
+        "title": "Confirm JBD BMS",
+        "description": "Configure {name} ({mac}).",
+        "data": {
+          "scan_interval": "Refresh Interval (seconds)",
+          "connection_mode": "Connection Mode",
+          "appkey": "BLE AppKey",
+          "password": "1st-Level Password (optional, needed for SN)"
+        }
+      }
+    },
+    "error": {
+      "invalid_mac": "Invalid Bluetooth MAC address (expected AA:BB:CC:DD:EE:FF).",
+      "cannot_connect": "Failed to connect to the BMS over Bluetooth.",
+      "invalid_auth": "BLE AppKey or password was rejected by the BMS."
+    },
+    "abort": {
+      "already_configured": "This BMS is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "JBD BMS Options",
+        "data": {
+          "scan_interval": "Refresh Interval (seconds)",
+          "connection_mode": "Connection Mode",
+          "appkey": "BLE AppKey",
+          "password": "1st-Level Password (optional, needed for SN)"
+        }
+      }
+    }
+  },
+  "selector": {
+    "connection_mode": {
+      "options": {
+        "auto": "Auto (persistent if < 15s, short if >= 15s)",
+        "persistent": "Persistent connection (keep connected)",
+        "short": "Short connection (disconnect after each poll)"
+      }
+    }
+  }
+}

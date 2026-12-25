@@ -1,0 +1,57 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "添加 JBD BMS",
+        "description": "选择已发现的 JBD 保护板或手动输入蓝牙 MAC 地址。",
+        "data": {
+          "mac": "蓝牙 MAC 地址",
+          "scan_interval": "刷新周期（秒）",
+          "connection_mode": "连接模式",
+          "appkey": "BLE AppKey",
+          "password": "一级密码（可选，读取 SN 需要）"
+        }
+      },
+      "bluetooth_confirm": {
+        "title": "确认添加 JBD BMS",
+        "description": "配置 {name} ({mac})。",
+        "data": {
+          "scan_interval": "刷新周期（秒）",
+          "connection_mode": "连接模式",
+          "appkey": "BLE AppKey",
+          "password": "一级密码（可选，读取 SN 需要）"
+        }
+      }
+    },
+    "error": {
+      "invalid_mac": "蓝牙 MAC 地址格式无效（例如 AA:BB:CC:DD:EE:FF）。",
+      "cannot_connect": "无法通过蓝牙连接到保护板。",
+      "invalid_auth": "BLE AppKey 或一级密码被保护板拒绝。"
+    },
+    "abort": {
+      "already_configured": "该保护板已配置。"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "JBD BMS 设置",
+        "data": {
+          "scan_interval": "刷新周期（秒）",
+          "connection_mode": "连接模式",
+          "appkey": "BLE AppKey",
+          "password": "一级密码（可选，读取 SN 需要）"
+        }
+      }
+    }
+  },
+  "selector": {
+    "connection_mode": {
+      "options": {
+        "auto": "自动（刷新周期 < 15 秒使用长连接，>= 15 秒使用短连接）",
+        "persistent": "长连接（始终保持蓝牙连接）",
+        "short": "短连接（每次轮询后断开）"
+      }
+    }
+  }
+}

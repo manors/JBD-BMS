@@ -26,6 +26,7 @@ Reverse-engineering the official Xiaoxiang/JBDBMS apps (`xiaoxiang.apk`, `JBDBMS
 ### Repository Layout
 - `common/`: Shared core library (`protocol.py`, `transport.py`, `actions.py`, `cli.py`) — shared by CLI/MQTT and vendored into standalone integrations such as Home Assistant.
 - `cli/`: CLI application (`jbd-cli`) and cross-platform installers (`install.sh`, `install_deps.py`, `install_deps.sh`, `requirements.txt`).
+- `custom_components/jbd_bms/`: Self-contained Home Assistant integration (works via ESPHome Bluetooth Proxy or local adapters).
 - `doc/`: Protocol specifications ([JBD_General_Protocol_V19_20220509.pdf](doc/JBD_General_Protocol_V19_20220509.pdf), [BLE_PROTOCOL.md](doc/BLE_PROTOCOL.md)).
 
 ### Quick Start
@@ -88,6 +89,7 @@ python3 cli/jbd-cli --uart -p /dev/ttyACM0 -a
 ### 仓库目录结构
 - `common/`：公共核心库（`protocol.py`、`transport.py`、`actions.py`、`cli.py`），供 CLI/MQTT 直接引用，也可拷贝同步至独立运行的 Home Assistant 集成目录。
 - `cli/`：命令行应用（`jbd-cli`）与跨平台安装脚本（`install.sh`、`install_deps.py`、`install_deps.sh`、`requirements.txt`）。
+- `custom_components/jbd_bms/`：独立的 Home Assistant 集成（支持 ESPHome Bluetooth Proxy 蓝牙代理与本地适配器）。
 - `doc/`：协议文档（[JBD_General_Protocol_V19_20220509.pdf](doc/JBD_General_Protocol_V19_20220509.pdf)、[BLE_PROTOCOL.md](doc/BLE_PROTOCOL.md)）。
 
 ### 快速开始
