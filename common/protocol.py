@@ -243,7 +243,7 @@ def make_cmd(rw: int, reg: int, data: bytes = b"", callback_id: bytes = b"") -> 
 
 
 def extract_frame(
-    buf: bytearray, cb_len: int, callback_id: bytes
+    buf: bytearray, cb_len: int = 0, callback_id: bytes = b""
 ) -> Optional[Tuple[int, int, bytes]]:
     """Extract and validate one JBD frame from buf, or return None if incomplete."""
     while buf and buf[0] != 0xDD:

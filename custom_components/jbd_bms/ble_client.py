@@ -98,7 +98,7 @@ class JbdBmsBleClient:
                 self._ffaa_payload = payload
                 self._ffaa_event.set()
                 return
-        parsed = extract_frame(self._buf)
+        parsed = extract_frame(self._buf, 0, b"")
         if parsed is not None:
             self._pending_result = parsed
             if self._event is not None:
