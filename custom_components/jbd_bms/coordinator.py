@@ -7,10 +7,9 @@ from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .ble_client import JbdBleAuthError, JbdBleError, JbdBmsBleClient
+from .ble_client import JbdBleError, JbdBmsBleClient
 from .const import (
     CONF_APPKEY,
     CONF_CONNECTION_MODE,
@@ -75,8 +74,6 @@ class JbdBmsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if data.get("sn") is None and self._cached_sn is not None:
                 data["sn"] = self._cached_sn
             return data
-        except JbdBleAuthError as err:
-            raise ConfigEntryAuthFailed(str(err)) from err
         except JbdBleError as err:
             raise UpdateFailed(str(err)) from err
 

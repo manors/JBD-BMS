@@ -155,17 +155,23 @@ class JbdBmsBleClient:
             await asyncio.sleep(0.2)
 
         if self.password and (password_active or not self.appkey):
-            rr = await self._ffaa_exchange(client, 0x17, b"", timeout=2.0)
-            if not rr:
-                raise JbdBleConnectionError("BLE getRandom (0x17) timed out")
-            enc = self._encode_mac_psw(rr[0], self.password)
-            payload = await self._ffaa_exchange(client, 0x18, enc, timeout=2.0)
-            if payload is None:
-                raise JbdBleConnectionError("BLE password auth (0x18) timed out")
-            if not payload or payload[-1] != 0x00:
+            for attempt in range(2):
+                rr = await self._ffaa_exchange(client, 0x17, b"", timeout=2.0)
+                if not rr:
+                    raise JbdBleConnectionError("BLE getRandom (0x17) timed out")
+                enc = self._encode_mac_psw(rr[0], self.password)
+                payload = await self._ffaa_exchange(client, 0x18, enc, timeout=2.0)
+                if payload is None:
+                    raise JbdBleConnectionError("BLE password auth (0x18) timed out")
+                if payload and payload[-1] == 0x00:
+                    await asyncio.sleep(0.2)
+                    break
                 status = payload[-1] if payload else 0xFF
+                if attempt == 0:
+                    _LOGGER.debug("BLE password auth (0x18) returned 0x%02X on %s, retrying once", status, self.mac)
+                    await asyncio.sleep(0.2)
+                    continue
                 raise JbdBleAuthError(f"BLE password rejected (status=0x{status:02X})")
-            await asyncio.sleep(0.2)
 
     async def _ensure_connected(self) -> BleakClientWithServiceCache:
         if self._client is not None and self._client.is_connected:
