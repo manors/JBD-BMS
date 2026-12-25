@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Cross-platform dependency installer for JBD BMS CLI Tool (with PEP 668 support)."""
+"""Cross-platform dependency installer for JBD BMS CLI Tool (auto-bootstraps pip/venv & PEP 668)."""
 import os
+import shutil
 import subprocess
 import sys
 from typing import List, Optional
@@ -13,9 +14,57 @@ def _venv_python(venv_dir: str) -> str:
     return os.path.join(venv_dir, "bin", "python")
 
 
+def _pkg_prefix() -> List[str]:
+    if os.name != "nt" and hasattr(os, "geteuid") and os.geteuid() != 0 and shutil.which("sudo"):
+        return ["sudo"]
+    return []
+
+
+def _install_system_python_tools(need_venv: bool = False) -> bool:
+    """Install python3-pip / python3-venv via OS package manager if available."""
+    prefix = _pkg_prefix()
+    if shutil.which("apt-get"):
+        pkgs = ["python3-pip", "python3-venv"] if need_venv else ["python3-pip"]
+        print(f"Installing system packages ({' '.join(pkgs)}) via apt-get...")
+        subprocess.run([*prefix, "apt-get", "update", "-qq"], check=False)
+        return subprocess.run([*prefix, "apt-get", "install", "-y", *pkgs]).returncode == 0
+    for mgr, cmd in [
+        ("dnf", ["dnf", "install", "-y", "python3-pip"]),
+        ("yum", ["yum", "install", "-y", "python3-pip"]),
+        ("pacman", ["pacman", "-Sy", "--noconfirm", "python-pip"]),
+        ("apk", ["apk", "add", "--no-cache", "py3-pip"]),
+        ("zypper", ["zypper", "install", "-y", "python3-pip"]),
+    ]:
+        if shutil.which(mgr):
+            print(f"Installing system pip via {mgr}...")
+            return subprocess.run([*prefix, *cmd]).returncode == 0
+    return False
+
+
+def _ensure_pip() -> None:
+    if subprocess.run([sys.executable, "-m", "pip", "--version"], capture_output=True).returncode == 0:
+        return
+    print("pip not found; bootstrapping pip...")
+    if subprocess.run([sys.executable, "-m", "ensurepip", "--upgrade"], capture_output=True).returncode == 0:
+        return
+    if _install_system_python_tools(need_venv=True):
+        if subprocess.run([sys.executable, "-m", "pip", "--version"], capture_output=True).returncode == 0:
+            return
+    print("Error: pip is not available and could not be installed automatically.", file=sys.stderr)
+    sys.exit(1)
+
+
 def _run_pip(py_exe: str, req_file: str, extra_args: Optional[List[str]] = None) -> subprocess.CompletedProcess:
     cmd = [py_exe, "-m", "pip", "install", *(extra_args or []), "-r", req_file]
     return subprocess.run(cmd, text=True, capture_output=True)
+
+
+def _create_venv(venv_dir: str) -> subprocess.CompletedProcess:
+    res = subprocess.run([sys.executable, "-m", "venv", venv_dir], text=True, capture_output=True)
+    if res.returncode != 0 and _install_system_python_tools(need_venv=True):
+        shutil.rmtree(venv_dir, ignore_errors=True)
+        res = subprocess.run([sys.executable, "-m", "venv", venv_dir], text=True, capture_output=True)
+    return res
 
 
 def main() -> None:
@@ -24,6 +73,8 @@ def main() -> None:
     if not os.path.exists(req_file):
         print(f"Error: {req_file} not found.")
         sys.exit(1)
+
+    _ensure_pip()
 
     print(f"Installing dependencies from {req_file} using {sys.executable}...")
     res = _run_pip(sys.executable, req_file)
@@ -38,11 +89,11 @@ def main() -> None:
         print(err_text, file=sys.stderr, end="")
         sys.exit(res.returncode)
 
-    # PEP 668 (Debian/Ubuntu/Armbian): create local .venv first
+    # PEP 668 (Debian/Ubuntu/Armbian): create local .venv (auto-installing python3-venv if missing)
     venv_dir = os.path.join(root, ".venv")
     venv_py = _venv_python(venv_dir)
-    print("Detected PEP 668 externally-managed Python environment; trying local .venv...")
-    venv_res = subprocess.run([sys.executable, "-m", "venv", venv_dir], text=True, capture_output=True)
+    print("Detected PEP 668 externally-managed Python environment; setting up local .venv...")
+    venv_res = _create_venv(venv_dir)
     if venv_res.returncode == 0 and os.path.exists(venv_py):
         res2 = _run_pip(venv_py, req_file)
         if res2.returncode == 0:

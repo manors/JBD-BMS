@@ -5,10 +5,47 @@ REPO_URL="https://github.com/manors/JBD-BMS"
 TAR_URL="${REPO_URL}/archive/refs/heads/main.tar.gz"
 INSTALL_DIR="${JBD_BMS_DIR:-$HOME/jbd-bms}"
 
-if ! command -v python3 >/dev/null 2>&1; then
-    echo "Error: python3 is required but not found." >&2
-    exit 1
+SUDO=""
+if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
+    SUDO="sudo"
 fi
+
+ensure_python_env() {
+    local need_py=0 need_pip=0 need_venv=0
+    if ! command -v python3 >/dev/null 2>&1; then
+        need_py=1 need_pip=1 need_venv=1
+    else
+        python3 -m pip --version >/dev/null 2>&1 || need_pip=1
+        python3 -c "import ensurepip, venv" >/dev/null 2>&1 || need_venv=1
+    fi
+
+    if [ "$need_py" -eq 0 ] && [ "$need_pip" -eq 0 ] && [ "$need_venv" -eq 0 ]; then
+        return 0
+    fi
+
+    echo "==> Detecting/installing missing Python environment (python3/pip/venv)..."
+    if command -v apt-get >/dev/null 2>&1; then
+        $SUDO apt-get update -qq
+        $SUDO apt-get install -y python3 python3-pip python3-venv
+    elif command -v dnf >/dev/null 2>&1; then
+        $SUDO dnf install -y python3 python3-pip
+    elif command -v yum >/dev/null 2>&1; then
+        $SUDO yum install -y python3 python3-pip
+    elif command -v pacman >/dev/null 2>&1; then
+        $SUDO pacman -Sy --noconfirm python python-pip
+    elif command -v apk >/dev/null 2>&1; then
+        $SUDO apk add --no-cache python3 py3-pip
+    elif command -v zypper >/dev/null 2>&1; then
+        $SUDO zypper install -y python3 python3-pip
+    elif command -v brew >/dev/null 2>&1; then
+        brew install python3
+    elif [ "$need_py" -eq 1 ]; then
+        echo "Error: python3 not found and no supported package manager detected." >&2
+        exit 1
+    fi
+}
+
+ensure_python_env
 
 echo "==> Installing JBD-BMS into ${INSTALL_DIR}..."
 
@@ -50,5 +87,5 @@ chmod +x "${BIN_DIR}/jbd-bms"
 echo ""
 echo "Installed successfully!"
 echo "  Directory : ${INSTALL_DIR}"
-echo "  Command   : ${BIN_DIR}/jbd-bms (or: python3 ${INSTALL_DIR}/jbd_bms.py)"
-echo "  Try now   : python3 ${INSTALL_DIR}/jbd_bms.py"
+echo "  Command   : ${BIN_DIR}/jbd-bms (or: ${PY_BIN} ${INSTALL_DIR}/jbd_bms.py)"
+echo "  Try now   : jbd-bms"
