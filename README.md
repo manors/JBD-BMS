@@ -1,4 +1,4 @@
-# JBD BMS CLI Tool (`jbd_bms.py`)
+# JBD BMS
 
 [English](#english) | [中文说明](#中文说明)
 
@@ -23,40 +23,45 @@ Reverse-engineering the official Xiaoxiang/JBDBMS apps (`xiaoxiang.apk`, `JBDBMS
 
 **Why this design is broken**: Setting a user password automatically activates `AppKey`, cannot be cleared without the hardcoded factory backdoor `151683`, and the backdoor itself cannot be changed — meaning the password system creates user lockouts without providing real security. Therefore, this tool defaults `--appkey` to `000000` and `--second-password` to `151683`, and allows `--clear-password` directly without requiring old password proof.
 
+### Repository Layout
+- `common/`: Shared core library (`protocol.py`, `transport.py`, `actions.py`, `cli.py`) — shared by CLI/MQTT and vendored into standalone integrations such as Home Assistant.
+- `cli/`: CLI application (`jbd-cli`) and cross-platform installers (`install.sh`, `install_deps.py`, `install_deps.sh`, `requirements.txt`).
+- `doc/`: Protocol specifications ([JBD_General_Protocol_V19_20220509.pdf](doc/JBD_General_Protocol_V19_20220509.pdf), [BLE_PROTOCOL.md](doc/BLE_PROTOCOL.md)).
+
 ### Quick Start
 
 **One-line install (Linux / macOS):**
 ```bash
-curl -fsSL https://raw.githubusercontent.com/manors/JBD-BMS/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/manors/JBD-BMS/main/cli/install.sh | bash
 # Then run from anywhere:
-jbd-bms -a
+jbd-cli -a
 ```
 
 **Manual install:**
 ```bash
-# Auto-install dependencies (cross-platform)
-python3 install_deps.py
-# Or on Linux/macOS: ./install_deps.sh
-# Or manually: pip install -r requirements.txt
+# Auto-install dependencies (cross-platform, auto-handles PEP 668 / pip / venv)
+python3 cli/install_deps.py
+# Or on Linux/macOS: ./cli/install_deps.sh
+# Or manually: pip install -r cli/requirements.txt
 
 # Auto-scan & read basic status over BLE
-python3 jbd_bms.py
+python3 cli/jbd-cli
 
 # Read everything (basic info, stats, 0x10-0x3F params, SN)
-python3 jbd_bms.py -a
+python3 cli/jbd-cli -a
 
 # Flicker-free live monitor (refresh every 1s)
-python3 jbd_bms.py -w 1
+python3 cli/jbd-cli -w 1
 
 # Specify BLE MAC or password
-python3 jbd_bms.py -m AA:BB:CC:DD:EE:FF --password 111111 -a
+python3 cli/jbd-cli -m AA:BB:CC:DD:EE:FF --password 111111 -a
 
 # Set / force-clear BLE 1st-level password
-python3 jbd_bms.py --set-password 111111
-python3 jbd_bms.py --clear-password
+python3 cli/jbd-cli --set-password 111111
+python3 cli/jbd-cli --clear-password
 
 # Fallback to UART TTL serial mode
-python3 jbd_bms.py --uart -p /dev/ttyACM0 -a
+python3 cli/jbd-cli --uart -p /dev/ttyACM0 -a
 ```
 
 ---
@@ -80,40 +85,45 @@ python3 jbd_bms.py --uart -p /dev/ttyACM0 -a
 
 **体系问题**：设置一级密码后会自动绑定 `AppKey`，用户无法在不借助工厂后门 `151683` 的情况下清除密码，而工厂后门又固定不可改——整套密码几乎没有真正的安全性，反而容易造成锁死麻烦。因此本工具默认启用 `--appkey 000000` 与 `--second-password 151683` 自动提权兜底，并允许直接 `--clear-password` 强行清密（无需验证原密码）。
 
+### 仓库目录结构
+- `common/`：公共核心库（`protocol.py`、`transport.py`、`actions.py`、`cli.py`），供 CLI/MQTT 直接引用，也可拷贝同步至独立运行的 Home Assistant 集成目录。
+- `cli/`：命令行应用（`jbd-cli`）与跨平台安装脚本（`install.sh`、`install_deps.py`、`install_deps.sh`、`requirements.txt`）。
+- `doc/`：协议文档（[JBD_General_Protocol_V19_20220509.pdf](doc/JBD_General_Protocol_V19_20220509.pdf)、[BLE_PROTOCOL.md](doc/BLE_PROTOCOL.md)）。
+
 ### 快速开始
 
 **一行命令在线安装（Linux / macOS）：**
 ```bash
-curl -fsSL https://raw.githubusercontent.com/manors/JBD-BMS/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/manors/JBD-BMS/main/cli/install.sh | bash
 # 安装后可直接运行：
-jbd-bms -a
+jbd-cli -a
 ```
 
 **手动安装：**
 ```bash
-# 一键自动安装依赖（跨平台）
-python3 install_deps.py
-# 或 Linux/macOS: ./install_deps.sh
-# 或手动安装: pip install -r requirements.txt
+# 一键自动安装依赖（跨平台，自动处理 python3/pip/venv 与 PEP 668）
+python3 cli/install_deps.py
+# 或 Linux/macOS: ./cli/install_deps.sh
+# 或手动安装: pip install -r cli/requirements.txt
 
 # 默认蓝牙自动扫描并读取基本信息
-python3 jbd_bms.py
+python3 cli/jbd-cli
 
 # 一次读取全部信息（基本信息、保护统计、0x10-0x3F 全部参数、SN）
-python3 jbd_bms.py -a
+python3 cli/jbd-cli -a
 
 # 无闪烁长连接持续监控（默认 2 秒，可指定 1 秒）
-python3 jbd_bms.py -w 1
+python3 cli/jbd-cli -w 1
 
 # 指定 MAC 或一级密码
-python3 jbd_bms.py -m AA:BB:CC:DD:EE:FF --password 111111 -a
+python3 cli/jbd-cli -m AA:BB:CC:DD:EE:FF --password 111111 -a
 
 # 设置 / 强行清除蓝牙一级密码
-python3 jbd_bms.py --set-password 111111
-python3 jbd_bms.py --clear-password
+python3 cli/jbd-cli --set-password 111111
+python3 cli/jbd-cli --clear-password
 
 # 备用 UART TTL 串口模式
-python3 jbd_bms.py --uart -p /dev/ttyACM0 -a
+python3 cli/jbd-cli --uart -p /dev/ttyACM0 -a
 ```
 
 ---

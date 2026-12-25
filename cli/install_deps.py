@@ -68,8 +68,9 @@ def _create_venv(venv_dir: str) -> subprocess.CompletedProcess:
 
 
 def main() -> None:
-    root = os.path.dirname(os.path.abspath(__file__))
-    req_file = os.path.join(root, "requirements.txt")
+    cli_dir = os.path.dirname(os.path.abspath(__file__))
+    repo_root = os.path.dirname(cli_dir)
+    req_file = os.path.join(cli_dir, "requirements.txt")
     if not os.path.exists(req_file):
         print(f"Error: {req_file} not found.")
         sys.exit(1)
@@ -89,8 +90,8 @@ def main() -> None:
         print(err_text, file=sys.stderr, end="")
         sys.exit(res.returncode)
 
-    # PEP 668 (Debian/Ubuntu/Armbian): create local .venv (auto-installing python3-venv if missing)
-    venv_dir = os.path.join(root, ".venv")
+    # PEP 668 (Debian/Ubuntu/Armbian): create local .venv at repo root (auto-installing python3-venv if missing)
+    venv_dir = os.path.join(repo_root, ".venv")
     venv_py = _venv_python(venv_dir)
     print("Detected PEP 668 externally-managed Python environment; setting up local .venv...")
     venv_res = _create_venv(venv_dir)

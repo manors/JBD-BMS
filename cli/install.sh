@@ -3,7 +3,7 @@ set -euo pipefail
 
 REPO_URL="https://github.com/manors/JBD-BMS"
 TAR_URL="${REPO_URL}/archive/refs/heads/main.tar.gz"
-INSTALL_DIR="${JBD_BMS_DIR:-$HOME/jbd-bms}"
+INSTALL_DIR="${JBD_BMS_DIR:-$HOME/jbd_bms}"
 
 SUDO=""
 if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
@@ -65,7 +65,7 @@ else
 fi
 
 echo "==> Installing Python dependencies..."
-python3 "${INSTALL_DIR}/install_deps.py"
+python3 "${INSTALL_DIR}/cli/install_deps.py"
 
 PY_BIN="python3"
 if [ -x "${INSTALL_DIR}/.venv/bin/python" ]; then
@@ -78,14 +78,14 @@ if [ ! -w "${BIN_DIR}" ]; then
     mkdir -p "${BIN_DIR}"
 fi
 
-cat > "${BIN_DIR}/jbd-bms" <<EOF
+cat > "${BIN_DIR}/jbd-cli" <<EOF
 #!/usr/bin/env bash
-exec "${PY_BIN}" "${INSTALL_DIR}/jbd_bms.py" "\$@"
+exec "${PY_BIN}" "${INSTALL_DIR}/cli/jbd-cli" "\$@"
 EOF
-chmod +x "${BIN_DIR}/jbd-bms"
+chmod +x "${BIN_DIR}/jbd-cli"
 
 echo ""
 echo "Installed successfully!"
 echo "  Directory : ${INSTALL_DIR}"
-echo "  Command   : ${BIN_DIR}/jbd-bms (or: ${PY_BIN} ${INSTALL_DIR}/jbd_bms.py)"
-echo "  Try now   : jbd-bms"
+echo "  Command   : ${BIN_DIR}/jbd-cli (or: ${PY_BIN} ${INSTALL_DIR}/cli/jbd-cli)"
+echo "  Try now   : jbd-cli"
