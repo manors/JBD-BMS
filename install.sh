@@ -30,6 +30,11 @@ fi
 echo "==> Installing Python dependencies..."
 python3 "${INSTALL_DIR}/install_deps.py"
 
+PY_BIN="python3"
+if [ -x "${INSTALL_DIR}/.venv/bin/python" ]; then
+    PY_BIN="${INSTALL_DIR}/.venv/bin/python"
+fi
+
 BIN_DIR="/usr/local/bin"
 if [ ! -w "${BIN_DIR}" ]; then
     BIN_DIR="$HOME/.local/bin"
@@ -38,7 +43,7 @@ fi
 
 cat > "${BIN_DIR}/jbd-bms" <<EOF
 #!/usr/bin/env bash
-exec python3 "${INSTALL_DIR}/jbd_bms.py" "\$@"
+exec "${PY_BIN}" "${INSTALL_DIR}/jbd_bms.py" "\$@"
 EOF
 chmod +x "${BIN_DIR}/jbd-bms"
 
