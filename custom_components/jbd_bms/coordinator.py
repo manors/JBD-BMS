@@ -27,6 +27,7 @@ from .const import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+MAX_CONSECUTIVE_FAILURES = 3
 
 
 def resolve_persistent_mode(connection_mode: str, scan_interval: int) -> bool:
@@ -56,6 +57,7 @@ class JbdBmsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         self._sn_queried = False
         self._cached_sn: str | None = None
+        self._consecutive_failures = 0
 
         super().__init__(
             hass,
@@ -67,6 +69,7 @@ class JbdBmsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def _async_update_data(self) -> dict[str, Any]:
         try:
             data = await self.client.async_read_all(read_sn=not self._sn_queried)
+            self._consecutive_failures = 0
             if not self._sn_queried:
                 self._sn_queried = True
                 if data.get("sn"):
@@ -75,6 +78,16 @@ class JbdBmsCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 data["sn"] = self._cached_sn
             return data
         except JbdBleError as err:
+            self._consecutive_failures += 1
+            if self.data is not None and self._consecutive_failures < MAX_CONSECUTIVE_FAILURES:
+                _LOGGER.warning(
+                    "Transient JBD BMS update failure (%d/%d) for %s: %s; keeping last state",
+                    self._consecutive_failures,
+                    MAX_CONSECUTIVE_FAILURES,
+                    self.mac,
+                    err,
+                )
+                return self.data
             raise UpdateFailed(str(err)) from err
 
     async def async_set_mos(self, chg_on: bool, dsg_on: bool) -> None:

@@ -115,7 +115,7 @@ class JbdBmsBleClient:
                 raise
 
     async def _ffaa_exchange(
-        self, client: BleakClientWithServiceCache, cmd_id: int, data: bytes = b"", timeout: float = 2.0
+        self, client: BleakClientWithServiceCache, cmd_id: int, data: bytes = b"", timeout: float = 3.5
     ) -> bytes | None:
         pkt = self._make_ffaa(cmd_id, data)
         self._buf.clear()
@@ -141,7 +141,7 @@ class JbdBmsBleClient:
     async def _authenticate(self, client: BleakClientWithServiceCache) -> None:
         password_active = False
         if self.appkey:
-            payload = await self._ffaa_exchange(client, 0x15, self.appkey.encode("ascii"), timeout=2.0)
+            payload = await self._ffaa_exchange(client, 0x15, self.appkey.encode("ascii"), timeout=3.5)
             if payload is None:
                 _LOGGER.debug("BLE AppKey (0x15) timed out on %s (legacy module), continuing", self.mac)
                 return
@@ -156,11 +156,11 @@ class JbdBmsBleClient:
 
         if self.password and (password_active or not self.appkey):
             for attempt in range(2):
-                rr = await self._ffaa_exchange(client, 0x17, b"", timeout=2.0)
+                rr = await self._ffaa_exchange(client, 0x17, b"", timeout=3.5)
                 if not rr:
                     raise JbdBleConnectionError("BLE getRandom (0x17) timed out")
                 enc = self._encode_mac_psw(rr[0], self.password)
-                payload = await self._ffaa_exchange(client, 0x18, enc, timeout=2.0)
+                payload = await self._ffaa_exchange(client, 0x18, enc, timeout=3.5)
                 if payload is None:
                     raise JbdBleConnectionError("BLE password auth (0x18) timed out")
                 if payload and payload[-1] == 0x00:
@@ -189,6 +189,11 @@ class JbdBmsBleClient:
             ble_device,
             f"JBD BMS ({self.mac})",
             disconnected_callback=self._on_disconnect,
+            max_attempts=6,
+            ble_device_callback=lambda: bluetooth.async_ble_device_from_address(
+                self.hass, self.mac, connectable=True
+            ),
+            use_services_cache=True,
         )
         try:
             await client.start_notify(BLE_RX_UUID, self._on_notify)
@@ -217,7 +222,7 @@ class JbdBmsBleClient:
             await self._close_unlocked()
 
     async def _send_and_recv(
-        self, client: BleakClientWithServiceCache, cmd: bytes, timeout: float = 2.0, retries: int = 2
+        self, client: BleakClientWithServiceCache, cmd: bytes, timeout: float = 3.5, retries: int = 3
     ) -> tuple[int, int, bytes] | None:
         for attempt in range(retries):
             self._buf.clear()
