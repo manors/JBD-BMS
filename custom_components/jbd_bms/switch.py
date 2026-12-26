@@ -20,8 +20,8 @@ async def async_setup_entry(
     coordinator: JbdBmsCoordinator = hass.data[DOMAIN][entry.entry_id]
     async_add_entities(
         [
-            JbdMosSwitch(coordinator, "chg_mos", "Charge MOS", "mdi:battery-charging"),
-            JbdMosSwitch(coordinator, "dsg_mos", "Discharge MOS", "mdi:battery-arrow-down"),
+            JbdMosSwitch(coordinator, "chg_mos", "mdi:battery-charging"),
+            JbdMosSwitch(coordinator, "dsg_mos", "mdi:battery-arrow-down"),
         ]
     )
 
@@ -29,10 +29,10 @@ async def async_setup_entry(
 class JbdMosSwitch(JbdBmsEntity, SwitchEntity):
     """Switch entity controlling Charge or Discharge MOS independently."""
 
-    def __init__(self, coordinator: JbdBmsCoordinator, field: str, name: str, icon: str) -> None:
+    def __init__(self, coordinator: JbdBmsCoordinator, field: str, icon: str) -> None:
         super().__init__(coordinator, f"switch_{field}")
         self._field = field
-        self._attr_name = name
+        self._attr_translation_key = field
         self._attr_icon = icon
 
     @property

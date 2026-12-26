@@ -53,5 +53,49 @@
         "short": "短连接（每次轮询后断开）"
       }
     }
+  },
+  "entity": {
+    "sensor": {
+      "total_voltage": { "name": "总电压" },
+      "current": { "name": "电流" },
+      "power": { "name": "功率" },
+      "soc": { "name": "剩余电量 (SOC)" },
+      "remaining_capacity": { "name": "剩余容量" },
+      "nominal_capacity": { "name": "标称容量" },
+      "cycles": { "name": "循环次数" },
+      "cell_min_voltage": { "name": "最低电芯电压" },
+      "cell_max_voltage": { "name": "最高电芯电压" },
+      "cell_delta_mv": { "name": "电芯压差" },
+      "balancing_cells": { "name": "均衡电芯" },
+      "protection_status": { "name": "保护状态" },
+      "ble_rssi": { "name": "蓝牙信号强度" },
+      "hardware_version": { "name": "硬件版本" },
+      "serial_number": { "name": "序列号 (SN)" },
+      "humidity": { "name": "湿度" },
+      "cell_voltage": { "name": "电芯 {index} 电压" },
+      "ntc_mos_temp": { "name": "MOS 管温度" },
+      "ntc_battery_temp": { "name": "电池探头温度" },
+      "ntc_temp": { "name": "NTC {index} 温度" },
+      "stat_sc_count": { "name": "短路保护次数" },
+      "stat_chg_oc_count": { "name": "充电过流保护次数" },
+      "stat_dsg_oc_count": { "name": "放电过流保护次数" },
+      "stat_cell_ov_count": { "name": "单体过压保护次数" },
+      "stat_cell_uv_count": { "name": "单体欠压保护次数" },
+      "stat_chg_ot_count": { "name": "充电过温保护次数" },
+      "stat_chg_ut_count": { "name": "充电低温保护次数" },
+      "stat_dsg_ot_count": { "name": "放电过温保护次数" },
+      "stat_dsg_ut_count": { "name": "放电低温保护次数" },
+      "stat_pack_ov_count": { "name": "整组过压保护次数" },
+      "stat_pack_uv_count": { "name": "整组欠压保护次数" },
+      "stat_system_reset_count": { "name": "系统复位次数" }
+    },
+    "binary_sensor": {
+      "alarm_active": { "name": "保护告警" },
+      "balancing_active": { "name": "均衡中" }
+    },
+    "switch": {
+      "chg_mos": { "name": "充电 MOS" },
+      "dsg_mos": { "name": "放电 MOS" }
+    }
   }
 }

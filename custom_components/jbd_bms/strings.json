@@ -53,5 +53,49 @@
         "short": "Short connection (disconnect after each poll)"
       }
     }
+  },
+  "entity": {
+    "sensor": {
+      "total_voltage": { "name": "Total Voltage" },
+      "current": { "name": "Current" },
+      "power": { "name": "Power" },
+      "soc": { "name": "State of Charge" },
+      "remaining_capacity": { "name": "Remaining Capacity" },
+      "nominal_capacity": { "name": "Nominal Capacity" },
+      "cycles": { "name": "Cycles" },
+      "cell_min_voltage": { "name": "Min Cell Voltage" },
+      "cell_max_voltage": { "name": "Max Cell Voltage" },
+      "cell_delta_mv": { "name": "Cell Voltage Delta" },
+      "balancing_cells": { "name": "Balancing Cells" },
+      "protection_status": { "name": "Protection Status" },
+      "ble_rssi": { "name": "BLE RSSI" },
+      "hardware_version": { "name": "Hardware Version" },
+      "serial_number": { "name": "Serial Number" },
+      "humidity": { "name": "Humidity" },
+      "cell_voltage": { "name": "Cell {index} Voltage" },
+      "ntc_mos_temp": { "name": "MOS Temperature" },
+      "ntc_battery_temp": { "name": "Battery Probe Temperature" },
+      "ntc_temp": { "name": "NTC {index} Temperature" },
+      "stat_sc_count": { "name": "Short Circuit Count" },
+      "stat_chg_oc_count": { "name": "Charge Overcurrent Count" },
+      "stat_dsg_oc_count": { "name": "Discharge Overcurrent Count" },
+      "stat_cell_ov_count": { "name": "Cell Overvoltage Count" },
+      "stat_cell_uv_count": { "name": "Cell Undervoltage Count" },
+      "stat_chg_ot_count": { "name": "Charge Overtemp Count" },
+      "stat_chg_ut_count": { "name": "Charge Undertemp Count" },
+      "stat_dsg_ot_count": { "name": "Discharge Overtemp Count" },
+      "stat_dsg_ut_count": { "name": "Discharge Undertemp Count" },
+      "stat_pack_ov_count": { "name": "Pack Overvoltage Count" },
+      "stat_pack_uv_count": { "name": "Pack Undervoltage Count" },
+      "stat_system_reset_count": { "name": "System Reset Count" }
+    },
+    "binary_sensor": {
+      "alarm_active": { "name": "Protection Alarm" },
+      "balancing_active": { "name": "Balancing" }
+    },
+    "switch": {
+      "chg_mos": { "name": "Charge MOS" },
+      "dsg_mos": { "name": "Discharge MOS" }
+    }
   }
 }

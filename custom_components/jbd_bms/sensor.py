@@ -40,7 +40,7 @@ class JbdSensorDescription(SensorEntityDescription):
 CORE_SENSORS: tuple[JbdSensorDescription, ...] = (
     JbdSensorDescription(
         key="total_voltage",
-        name="Total Voltage",
+        translation_key="total_voltage",
         native_unit_of_measurement=UnitOfElectricPotential.VOLT,
         device_class=SensorDeviceClass.VOLTAGE,
         state_class=SensorStateClass.MEASUREMENT,
@@ -49,7 +49,7 @@ CORE_SENSORS: tuple[JbdSensorDescription, ...] = (
     ),
     JbdSensorDescription(
         key="current",
-        name="Current",
+        translation_key="current",
         native_unit_of_measurement=UnitOfElectricCurrent.AMPERE,
         device_class=SensorDeviceClass.CURRENT,
         state_class=SensorStateClass.MEASUREMENT,
@@ -58,7 +58,7 @@ CORE_SENSORS: tuple[JbdSensorDescription, ...] = (
     ),
     JbdSensorDescription(
         key="power",
-        name="Power",
+        translation_key="power",
         native_unit_of_measurement=UnitOfPower.WATT,
         device_class=SensorDeviceClass.POWER,
         state_class=SensorStateClass.MEASUREMENT,
@@ -67,7 +67,7 @@ CORE_SENSORS: tuple[JbdSensorDescription, ...] = (
     ),
     JbdSensorDescription(
         key="soc",
-        name="State of Charge",
+        translation_key="soc",
         native_unit_of_measurement=PERCENTAGE,
         device_class=SensorDeviceClass.BATTERY,
         state_class=SensorStateClass.MEASUREMENT,
@@ -75,7 +75,7 @@ CORE_SENSORS: tuple[JbdSensorDescription, ...] = (
     ),
     JbdSensorDescription(
         key="remaining_capacity",
-        name="Remaining Capacity",
+        translation_key="remaining_capacity",
         native_unit_of_measurement="Ah",
         state_class=SensorStateClass.MEASUREMENT,
         suggested_display_precision=2,
@@ -84,24 +84,22 @@ CORE_SENSORS: tuple[JbdSensorDescription, ...] = (
     ),
     JbdSensorDescription(
         key="nominal_capacity",
-        name="Nominal Capacity",
+        translation_key="nominal_capacity",
         native_unit_of_measurement="Ah",
-        entity_category=EntityCategory.DIAGNOSTIC,
         suggested_display_precision=2,
         icon="mdi:battery",
         value_fn=lambda d: d.get("nom_cap"),
     ),
     JbdSensorDescription(
         key="cycles",
-        name="Cycles",
+        translation_key="cycles",
         state_class=SensorStateClass.TOTAL_INCREASING,
-        entity_category=EntityCategory.DIAGNOSTIC,
         icon="mdi:counter",
         value_fn=lambda d: d.get("cycles"),
     ),
     JbdSensorDescription(
         key="cell_min_voltage",
-        name="Min Cell Voltage",
+        translation_key="cell_min_voltage",
         native_unit_of_measurement=UnitOfElectricPotential.VOLT,
         device_class=SensorDeviceClass.VOLTAGE,
         state_class=SensorStateClass.MEASUREMENT,
@@ -110,7 +108,7 @@ CORE_SENSORS: tuple[JbdSensorDescription, ...] = (
     ),
     JbdSensorDescription(
         key="cell_max_voltage",
-        name="Max Cell Voltage",
+        translation_key="cell_max_voltage",
         native_unit_of_measurement=UnitOfElectricPotential.VOLT,
         device_class=SensorDeviceClass.VOLTAGE,
         state_class=SensorStateClass.MEASUREMENT,
@@ -119,7 +117,7 @@ CORE_SENSORS: tuple[JbdSensorDescription, ...] = (
     ),
     JbdSensorDescription(
         key="cell_delta_mv",
-        name="Cell Voltage Delta",
+        translation_key="cell_delta_mv",
         native_unit_of_measurement=UnitOfElectricPotential.MILLIVOLT,
         device_class=SensorDeviceClass.VOLTAGE,
         state_class=SensorStateClass.MEASUREMENT,
@@ -128,55 +126,54 @@ CORE_SENSORS: tuple[JbdSensorDescription, ...] = (
     ),
     JbdSensorDescription(
         key="balancing_cells",
-        name="Balancing Cells",
-        entity_category=EntityCategory.DIAGNOSTIC,
+        translation_key="balancing_cells",
         icon="mdi:scale-balance",
         value_fn=lambda d: ", ".join(f"C{c}" for c in d.get("balancing", [])) or "None",
     ),
     JbdSensorDescription(
         key="protection_status",
-        name="Protection Status",
+        translation_key="protection_status",
         entity_category=EntityCategory.DIAGNOSTIC,
         icon="mdi:shield-alert",
         value_fn=lambda d: ", ".join(d.get("protection", [])) or "Normal",
     ),
     JbdSensorDescription(
         key="ble_rssi",
-        name="BLE RSSI",
+        translation_key="ble_rssi",
         native_unit_of_measurement=SIGNAL_STRENGTH_DECIBELS_MILLIWATT,
         device_class=SensorDeviceClass.SIGNAL_STRENGTH,
         state_class=SensorStateClass.MEASUREMENT,
-        entity_category=EntityCategory.DIAGNOSTIC,
         value_fn=lambda d: d.get("rssi"),
     ),
     JbdSensorDescription(
         key="hardware_version",
-        name="Hardware Version",
+        translation_key="hardware_version",
         entity_category=EntityCategory.DIAGNOSTIC,
         icon="mdi:chip",
         value_fn=lambda d: d.get("hw_version"),
     ),
     JbdSensorDescription(
         key="serial_number",
-        name="Serial Number",
+        translation_key="serial_number",
         entity_category=EntityCategory.DIAGNOSTIC,
         icon="mdi:identifier",
         value_fn=lambda d: d.get("sn"),
     ),
 )
 
-_PROTECT_STAT_LABELS = {
-    "sc_count": "Short Circuit Count",
-    "chg_oc_count": "Charge Overcurrent Count",
-    "dsg_oc_count": "Discharge Overcurrent Count",
-    "cell_ov_count": "Cell Overvoltage Count",
-    "cell_uv_count": "Cell Undervoltage Count",
-    "chg_ot_count": "Charge Overtemp Count",
-    "chg_ut_count": "Charge Undertemp Count",
-    "dsg_ot_count": "Discharge Overtemp Count",
-    "dsg_ut_count": "Discharge Undertemp Count",
-    "pack_ov_count": "Pack Overvoltage Count",
-    "pack_uv_count": "Pack Undervoltage Count",
+_PROTECT_STAT_TRANSLATION_KEYS = {
+    "Short circuit count": "stat_sc_count",
+    "Charge overcurrent count": "stat_chg_oc_count",
+    "Discharge overcurrent count": "stat_dsg_oc_count",
+    "Cell overvoltage count": "stat_cell_ov_count",
+    "Cell undervoltage count": "stat_cell_uv_count",
+    "Charge over-temp count": "stat_chg_ot_count",
+    "Charge under-temp count": "stat_chg_ut_count",
+    "Discharge over-temp count": "stat_dsg_ot_count",
+    "Discharge under-temp count": "stat_dsg_ut_count",
+    "Pack overvoltage count": "stat_pack_ov_count",
+    "Pack undervoltage count": "stat_pack_uv_count",
+    "System reset count": "stat_system_reset_count",
 }
 
 
@@ -201,7 +198,7 @@ async def async_setup_entry(
                 coordinator,
                 JbdSensorDescription(
                     key="humidity",
-                    name="Humidity",
+                    translation_key="humidity",
                     native_unit_of_measurement=PERCENTAGE,
                     device_class=SensorDeviceClass.HUMIDITY,
                     state_class=SensorStateClass.MEASUREMENT,
@@ -210,7 +207,9 @@ async def async_setup_entry(
             )
         )
 
-    for stat_key in PROTECT_STAT_NAMES:
+    protect_stats = data.get("protect_stats") or {}
+    stat_keys = [k for k in PROTECT_STAT_NAMES if k in protect_stats] if protect_stats else list(PROTECT_STAT_NAMES)
+    for stat_key in stat_keys:
         entities.append(JbdProtectStatSensor(coordinator, stat_key))
 
     async_add_entities(entities)
@@ -237,11 +236,12 @@ class JbdCellVoltageSensor(JbdBmsEntity, SensorEntity):
     _attr_device_class = SensorDeviceClass.VOLTAGE
     _attr_state_class = SensorStateClass.MEASUREMENT
     _attr_suggested_display_precision = 3
+    _attr_translation_key = "cell_voltage"
 
     def __init__(self, coordinator: JbdBmsCoordinator, index: int) -> None:
         super().__init__(coordinator, f"cell_{index + 1}_voltage")
         self._index = index
-        self._attr_name = f"Cell {index + 1} Voltage"
+        self._attr_translation_placeholders = {"index": str(index + 1)}
 
     @property
     def native_value(self) -> float | None:
@@ -260,7 +260,13 @@ class JbdTempSensor(JbdBmsEntity, SensorEntity):
     def __init__(self, coordinator: JbdBmsCoordinator, index: int) -> None:
         super().__init__(coordinator, f"ntc_{index + 1}_temp")
         self._index = index
-        self._attr_name = f"NTC {index + 1} Temperature"
+        if index == 0:
+            self._attr_translation_key = "ntc_mos_temp"
+        elif index == 1:
+            self._attr_translation_key = "ntc_battery_temp"
+        else:
+            self._attr_translation_key = "ntc_temp"
+            self._attr_translation_placeholders = {"index": str(index + 1)}
 
     @property
     def native_value(self) -> float | None:
@@ -278,7 +284,7 @@ class JbdProtectStatSensor(JbdBmsEntity, SensorEntity):
     def __init__(self, coordinator: JbdBmsCoordinator, stat_key: str) -> None:
         super().__init__(coordinator, f"stat_{stat_key}")
         self._stat_key = stat_key
-        self._attr_name = _PROTECT_STAT_LABELS.get(stat_key, stat_key)
+        self._attr_translation_key = _PROTECT_STAT_TRANSLATION_KEYS.get(stat_key, "stat_sc_count")
 
     @property
     def native_value(self) -> int | None:

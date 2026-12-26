@@ -11,7 +11,6 @@ from homeassistant.components.binary_sensor import (
     BinarySensorEntityDescription,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
@@ -30,28 +29,15 @@ class JbdBinarySensorDescription(BinarySensorEntityDescription):
 BINARY_SENSORS: tuple[JbdBinarySensorDescription, ...] = (
     JbdBinarySensorDescription(
         key="alarm_active",
-        name="Protection Alarm",
+        translation_key="alarm_active",
         device_class=BinarySensorDeviceClass.PROBLEM,
         is_on_fn=lambda d: bool(d.get("protection")),
     ),
     JbdBinarySensorDescription(
         key="balancing_active",
-        name="Balancing",
-        entity_category=EntityCategory.DIAGNOSTIC,
+        translation_key="balancing_active",
         icon="mdi:scale-balance",
         is_on_fn=lambda d: bool(d.get("balancing")),
-    ),
-    JbdBinarySensorDescription(
-        key="chg_mos_state",
-        name="Charge MOS State",
-        entity_category=EntityCategory.DIAGNOSTIC,
-        is_on_fn=lambda d: d.get("chg_mos"),
-    ),
-    JbdBinarySensorDescription(
-        key="dsg_mos_state",
-        name="Discharge MOS State",
-        entity_category=EntityCategory.DIAGNOSTIC,
-        is_on_fn=lambda d: d.get("dsg_mos"),
     ),
 )
 
