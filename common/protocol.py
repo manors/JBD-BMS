@@ -118,7 +118,7 @@ SINGLE_PARAM_REGS = [
     (0x2A, "Balance start (mV)", "mv"),
     (0x2B, "Balance delta (mV)", "mv"),
     (0x2C, "Shunt resistor (0.1mOhm)", "raw"),
-    (0x2D, "Function config", "hex"),
+    (0x2D, "Function config", "func_cfg"),
     (0x2E, "NTC config", "hex"),
     (0x2F, "Cell count", "raw"),
     (0x30, "FET / switch time (s)", "raw"),
@@ -137,7 +137,26 @@ SINGLE_PARAM_REGS = [
     (0x3D, "Cell UV/OV delay (s)", "delay_pair"),
     (0x3E, "Chg OC delay/rel (s)", "delay_pair"),
     (0x3F, "Dsg OC delay/rel (s)", "delay_pair"),
+    (0x42, "OCV 90% voltage (mV)", "mv"),
+    (0x43, "OCV 70% voltage (mV)", "mv"),
+    (0x44, "OCV 50% voltage (mV)", "mv"),
+    (0x45, "OCV 30% voltage (mV)", "mv"),
+    (0x46, "OCV 10% voltage (mV)", "mv"),
 ]
+
+FUNCTION_CONFIG_FLAGS = {
+    0: "SW_EN (Switch)",
+    1: "LOAD_EN (Load detect)",
+    2: "BAL_EN (Balance)",
+    3: "CHG_BAL (Charge-only balance)",
+    4: "LED_EN (LED indicator)",
+    5: "LED_NUM (LED count mode)",
+    6: "FCC_LIMIT (FCC limit)",
+    7: "RTC_EN (RTC)",
+    8: "CHG_HANDSHAKE (Charge handshake)",
+    9: "GPS_EN (GPS)",
+    10: "BUZZER_EN (Buzzer)",
+}
 
 F2_FIELDS = [
     ("cell_ov_prot", 0, ">H", 1, "mV", "Cell OV protect"),
@@ -288,6 +307,10 @@ def format_reg_value(raw_bytes: bytes, value_type: str) -> str:
         return f"{(u16 - 2731) / 10.0:.1f}"
     if value_type == "hex":
         return f"0x{u16:04X}"
+    if value_type == "func_cfg":
+        flags = [name for bit, name in FUNCTION_CONFIG_FLAGS.items() if (u16 >> bit) & 1]
+        flags.extend(f"bit{bit}" for bit in range(11, 16) if (u16 >> bit) & 1)
+        return f"0x{u16:04X} ({', '.join(flags) if flags else 'None'})"
     if value_type == "date":
         return f"{((u16 >> 9) & 0x7F) + 2000}-{(u16 >> 5) & 0x0F:02d}-{u16 & 0x1F:02d} (0x{u16:04X})"
     if value_type == "delay_pair":
