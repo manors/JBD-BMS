@@ -67,13 +67,51 @@ def _create_venv(venv_dir: str) -> subprocess.CompletedProcess:
     return res
 
 
+def _try_apt_python_deps() -> bool:
+    """Try installing prebuilt bleak/pyserial via apt-get (lightweight, no venv)."""
+    if not shutil.which("apt-get"):
+        return False
+    prefix = _pkg_prefix()
+    print("Trying lightweight system packages (python3-bleak python3-serial) via apt-get...")
+    subprocess.run([*prefix, "apt-get", "update", "-qq"], check=False)
+    if subprocess.run([*prefix, "apt-get", "install", "-y", "python3-bleak", "python3-serial"]).returncode != 0:
+        return False
+    return subprocess.run([sys.executable, "-c", "import bleak, serial"], capture_output=True).returncode == 0
+
+
 def main() -> None:
+    no_venv = "--no-venv" in sys.argv[1:] or os.environ.get("NO_VENV") == "1"
     cli_dir = os.path.dirname(os.path.abspath(__file__))
     repo_root = os.path.dirname(cli_dir)
     req_file = os.path.join(cli_dir, "requirements.txt")
     if not os.path.exists(req_file):
         print(f"Error: {req_file} not found.")
         sys.exit(1)
+
+    if no_venv:
+        if _try_apt_python_deps():
+            print("All dependencies installed via apt-get (no venv).")
+            return
+        _ensure_pip()
+        print(f"Installing dependencies without venv using {sys.executable}...")
+        res = _run_pip(sys.executable, req_file)
+        if res.returncode == 0:
+            if res.stdout:
+                print(res.stdout, end="")
+            print("All dependencies installed successfully (no venv).")
+            return
+        err_text = (res.stderr or "") + (res.stdout or "")
+        if "externally-managed-environment" in err_text:
+            res_bsp = _run_pip(sys.executable, req_file, ["--break-system-packages"])
+            if res_bsp.returncode == 0:
+                if res_bsp.stdout:
+                    print(res_bsp.stdout, end="")
+                print("All dependencies installed successfully (no venv, --break-system-packages).")
+                return
+            print((res_bsp.stderr or "") + (res_bsp.stdout or ""), file=sys.stderr, end="")
+            sys.exit(res_bsp.returncode)
+        print(err_text, file=sys.stderr, end="")
+        sys.exit(res.returncode)
 
     _ensure_pip()
 

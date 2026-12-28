@@ -24,10 +24,15 @@ A toolkit for **JBD (Jiabaida / Xiaoxiang)** Smart Lithium BMS boards, featuring
 ### 1. CLI Tool (`cli/jbd-cli`)
 
 #### Installation
-**One-line install (Linux / macOS, auto-bootstraps `python3` / `pip` / `.venv` for PEP 668):**
+**One-line install into `/opt/jbd_bms` (default, isolated `.venv` on PEP 668 systems):**
 ```bash
 curl -fsSL https://raw.githubusercontent.com/manors/JBD-BMS/main/cli/install.sh | bash
 jbd-cli -a
+```
+
+**Lightweight install without `.venv` (for low-resource Linux / Armbian hosts; prefers `apt` `python3-bleak` / `python3-serial`, falls back to `--break-system-packages`):**
+```bash
+curl -fsSL https://raw.githubusercontent.com/manors/JBD-BMS/main/cli/install.sh | bash -s -- --no-venv
 ```
 
 **Manual install:**
@@ -138,10 +143,15 @@ Built upon [JBD_General_Protocol_V19_20220509.pdf](doc/JBD_General_Protocol_V19_
 ### 1. 命令行工具（`cli/jbd-cli`）
 
 #### 安装方式
-**一行命令在线安装（Linux / macOS，自动补齐 `python3` / `pip` / `.venv` 并兼容 PEP 668）：**
+**一行命令在线安装到 `/opt/jbd_bms`（默认，PEP 668 系统自动创建 `.venv`）：**
 ```bash
 curl -fsSL https://raw.githubusercontent.com/manors/JBD-BMS/main/cli/install.sh | bash
 jbd-cli -a
+```
+
+**轻量免 `venv` 安装（适合低配小主机 / Armbian；优先尝试 `apt` 安装 `python3-bleak` / `python3-serial`，否则回退 `--break-system-packages`）：**
+```bash
+curl -fsSL https://raw.githubusercontent.com/manors/JBD-BMS/main/cli/install.sh | bash -s -- --no-venv
 ```
 
 **手动安装：**

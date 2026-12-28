@@ -145,17 +145,17 @@ SINGLE_PARAM_REGS = [
 ]
 
 FUNCTION_CONFIG_FLAGS = {
-    0: "SW_EN (Switch)",
-    1: "LOAD_EN (Load detect)",
-    2: "BAL_EN (Balance)",
-    3: "CHG_BAL (Charge-only balance)",
-    4: "LED_EN (LED indicator)",
-    5: "LED_NUM (LED count mode)",
-    6: "FCC_LIMIT (FCC limit)",
-    7: "RTC_EN (RTC)",
-    8: "CHG_HANDSHAKE (Charge handshake)",
-    9: "GPS_EN (GPS)",
-    10: "BUZZER_EN (Buzzer)",
+    0: "SW_EN",
+    1: "LOAD_EN",
+    2: "BAL_EN",
+    3: "CHG_BAL",
+    4: "LED_EN",
+    5: "LED_NUM",
+    6: "FCC_LIMIT",
+    7: "RTC_EN",
+    8: "CHG_HANDSHAKE",
+    9: "GPS_EN",
+    10: "BUZZER_EN",
 }
 
 F2_FIELDS = [
