@@ -302,11 +302,11 @@ def format_reg_value(raw_bytes: bytes, value_type: str) -> str:
     u16 = struct.unpack(">H", raw_bytes[:2])[0]
     s16 = struct.unpack(">h", raw_bytes[:2])[0]
     if value_type in ("cap", "pack_v", "chg_i"):
-        return f"{u16 / 100.0:.2f}"
+        return f"{u16 / 100.0:.2f} ({u16})"
     if value_type == "dsg_i":
-        return f"{abs(s16) / 100.0:.2f}"
+        return f"{abs(s16) / 100.0:.2f} ({s16} / 0x{u16:04X})"
     if value_type == "temp":
-        return f"{(u16 - 2731) / 10.0:.1f}"
+        return f"{(u16 - 2731) / 10.0:.1f} ({u16})"
     if value_type == "hex":
         return f"0x{u16:04X}"
     if value_type == "func_cfg":
