@@ -57,7 +57,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p.add_argument("--read-params", action="store_true", help="Read protection/config parameters via single registers")
     p.add_argument("--read-reg", type=lambda x: int(x, 0), help="Read a single register in factory mode (e.g. 0x2A)")
-    p.add_argument("--write-reg", nargs=2, metavar=("REG", "VAL"), help="Write uint16 to a single register in factory mode")
+    p.add_argument("--write-reg", nargs=2, action="append", metavar=("REG", "VAL"), help="Write uint16 to a single register in factory mode (repeatable)")
     p.add_argument("--set-cap", type=float, help="Set nominal capacity in Ah (register 0x10)")
     p.add_argument("--set-cycle-cap", type=float, help="Set cycle capacity in Ah (register 0x11)")
     p.add_argument("--read-f2", action="store_true", help="Read 0xF2 protection parameter block")
@@ -177,12 +177,14 @@ def main() -> None:
 
             if args.write_reg is not None:
                 did_action = True
-                reg, val = int(args.write_reg[0], 0), int(args.write_reg[1], 0)
                 save_flag = [False]
                 with factory_mode(conn, save_flag=save_flag, wakeup=wk, callback_id=cb_id):
-                    r = send_and_recv(conn, make_cmd(0x5A, reg, struct.pack(">H", val), cb_id), callback_id=cb_id)
-                    print(f"Write reg 0x{reg:02X} = 0x{val:04X} ({val}) -> {format_status(r)}")
-                    save_flag[0] = bool(r and r[1] == 0x00)
+                    for reg_str, val_str in args.write_reg:
+                        reg, val = int(reg_str, 0), int(val_str, 0)
+                        r = send_and_recv(conn, make_cmd(0x5A, reg, struct.pack(">H", val), cb_id), callback_id=cb_id)
+                        print(f"Write reg 0x{reg:02X} = 0x{val:04X} ({val}) -> {format_status(r)}")
+                        if r and r[1] == 0x00:
+                            save_flag[0] = True
 
             if args.read_all:
                 did_action = True
