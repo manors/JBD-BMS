@@ -119,7 +119,7 @@ SINGLE_PARAM_REGS = [
     (0x2B, "Balance delta (mV)", "mv"),
     (0x2C, "Shunt resistor (0.1mOhm)", "raw"),
     (0x2D, "Function config", "func_cfg"),
-    (0x2E, "NTC config", "hex"),
+    (0x2E, "NTC config", "ntc_cfg"),
     (0x2F, "Cell count", "raw"),
     (0x30, "FET / switch time (s)", "raw"),
     (0x31, "LED work time (s)", "raw"),
@@ -129,8 +129,8 @@ SINGLE_PARAM_REGS = [
     (0x35, "OCV 20% voltage (mV)", "mv"),
     (0x36, "Hard cell OV protect (mV)", "mv"),
     (0x37, "Hard cell UV protect (mV)", "mv"),
-    (0x38, "Hard Chg/Dsg OC cfg", "hex"),
-    (0x39, "Hard SC / release cfg", "hex"),
+    (0x38, "Hard SC / DSG OC2 cfg", "hard_oc_sc"),
+    (0x39, "Hard UV/OV dly / SC rel", "hard_delay_screl"),
     (0x3A, "Chg UT/OT delay (s)", "delay_pair"),
     (0x3B, "Dsg UT/OT delay (s)", "delay_pair"),
     (0x3C, "Pack UV/OV delay (s)", "delay_pair"),
@@ -222,6 +222,8 @@ F3_FIELDS = [
     ("ocv_10", 48, ">H", 1, "mV", "10% OCV"),
 ]
 
+HCUVP_DELAY_S = {0: 1, 1: 4, 2: 8, 3: 16}
+HCOVP_DELAY_S = {0: 1, 1: 2, 2: 4, 3: 8}
 SCD_DELAY_US = {0: 70, 1: 100, 2: 200, 3: 400}
 SCD_THRESH_MV_RSNS0 = {0: 22, 1: 33, 2: 44, 3: 56, 4: 67, 5: 78, 6: 89, 7: 100}
 SCD_THRESH_MV_RSNS1 = {0: 44, 1: 67, 2: 89, 3: 111, 4: 133, 5: 155, 6: 178, 7: 200}
@@ -311,6 +313,22 @@ def format_reg_value(raw_bytes: bytes, value_type: str) -> str:
         flags = [name for bit, name in FUNCTION_CONFIG_FLAGS.items() if (u16 >> bit) & 1]
         flags.extend(f"bit{bit}" for bit in range(11, 16) if (u16 >> bit) & 1)
         return f"0x{u16:04X} ({', '.join(flags) if flags else 'None'})"
+    if value_type == "ntc_cfg":
+        ntcs = [f"NTC{bit + 1}" for bit in range(16) if (u16 >> bit) & 1]
+        return f"0x{u16:04X} ({', '.join(ntcs) if ntcs else 'None'})"
+    if value_type == "hard_oc_sc":
+        hi, lo = (u16 >> 8) & 0xFF, u16 & 0xFF
+        rsns = (hi >> 7) & 1
+        sc_dly = SCD_DELAY_US.get((hi >> 3) & 0x03, (hi >> 3) & 0x03)
+        sc_mv = (SCD_THRESH_MV_RSNS1 if rsns else SCD_THRESH_MV_RSNS0).get(hi & 0x07, hi & 0x07)
+        oc_dly = OCD_DELAY_MS.get((lo >> 4) & 0x07, (lo >> 4) & 0x07)
+        oc_mv = (OCD_THRESH_MV_RSNS1 if rsns else OCD_THRESH_MV_RSNS0).get(lo & 0x0F, lo & 0x0F)
+        return f"0x{u16:04X} (RSNS={rsns}, SC={sc_mv}mV/{sc_dly}us, OCD2={oc_mv}mV/{oc_dly}ms)"
+    if value_type == "hard_delay_screl":
+        hi, lo = (u16 >> 8) & 0xFF, u16 & 0xFF
+        uv_dly = HCUVP_DELAY_S.get((hi >> 6) & 0x03, (hi >> 6) & 0x03)
+        ov_dly = HCOVP_DELAY_S.get((hi >> 4) & 0x03, (hi >> 4) & 0x03)
+        return f"0x{u16:04X} (HUV_dly={uv_dly}s, HOV_dly={ov_dly}s, SC_rel={lo}s)"
     if value_type == "date":
         return f"{((u16 >> 9) & 0x7F) + 2000}-{(u16 >> 5) & 0x0F:02d}-{u16 & 0x1F:02d} (0x{u16:04X})"
     if value_type == "delay_pair":

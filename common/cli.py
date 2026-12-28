@@ -170,7 +170,8 @@ def main() -> None:
                     r = send_and_recv(conn, make_cmd(0xA5, args.read_reg, callback_id=cb_id), callback_id=cb_id)
                     if r and r[1] == 0x00:
                         u16 = struct.unpack(">H", r[2][:2])[0] if len(r[2]) >= 2 else None
-                        extra = f"  {format_reg_value(r[2], 'func_cfg')}" if args.read_reg == 0x2D and len(r[2]) >= 2 else ""
+                        reg_fmt = {0x2D: "func_cfg", 0x2E: "ntc_cfg", 0x38: "hard_oc_sc", 0x39: "hard_delay_screl"}.get(args.read_reg)
+                        extra = f"  {format_reg_value(r[2], reg_fmt)}" if reg_fmt and len(r[2]) >= 2 else ""
                         print(f"Reg 0x{args.read_reg:02X}: hex={r[2].hex()} u16={u16}{extra}")
                     else:
                         print(f"Read reg 0x{args.read_reg:02X} -> {format_status(r)}")
