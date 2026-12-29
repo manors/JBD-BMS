@@ -90,31 +90,31 @@ PROTECT_STAT_NAMES = [
 ]
 
 SINGLE_PARAM_REGS = [
-    (0x10, "Nominal capacity (Ah)", "cap"),
-    (0x11, "Cycle capacity (Ah)", "cap"),
+    (0x10, "Nominal capacity (10mAh)", "cap"),
+    (0x11, "Cycle capacity (10mAh)", "cap"),
     (0x12, "Cell full voltage (mV)", "mv"),
     (0x13, "Cell empty voltage (mV)", "mv"),
     (0x14, "Self-discharge rate (0.1%)", "raw"),
     (0x15, "Production date", "date"),
     (0x17, "Cycle count", "raw"),
-    (0x18, "Chg OT protect (C)", "temp"),
-    (0x19, "Chg OT release (C)", "temp"),
-    (0x1A, "Chg UT protect (C)", "temp"),
-    (0x1B, "Chg UT release (C)", "temp"),
-    (0x1C, "Dsg OT protect (C)", "temp"),
-    (0x1D, "Dsg OT release (C)", "temp"),
-    (0x1E, "Dsg UT protect (C)", "temp"),
-    (0x1F, "Dsg UT release (C)", "temp"),
-    (0x20, "Pack OV protect (V)", "pack_v"),
-    (0x21, "Pack OV release (V)", "pack_v"),
-    (0x22, "Pack UV protect (V)", "pack_v"),
-    (0x23, "Pack UV release (V)", "pack_v"),
+    (0x18, "Chg OT protect (0.1K)", "temp"),
+    (0x19, "Chg OT release (0.1K)", "temp"),
+    (0x1A, "Chg UT protect (0.1K)", "temp"),
+    (0x1B, "Chg UT release (0.1K)", "temp"),
+    (0x1C, "Dsg OT protect (0.1K)", "temp"),
+    (0x1D, "Dsg OT release (0.1K)", "temp"),
+    (0x1E, "Dsg UT protect (0.1K)", "temp"),
+    (0x1F, "Dsg UT release (0.1K)", "temp"),
+    (0x20, "Pack OV protect (10mV)", "pack_v"),
+    (0x21, "Pack OV release (10mV)", "pack_v"),
+    (0x22, "Pack UV protect (10mV)", "pack_v"),
+    (0x23, "Pack UV release (10mV)", "pack_v"),
     (0x24, "Cell OV protect (mV)", "mv"),
     (0x25, "Cell OV release (mV)", "mv"),
     (0x26, "Cell UV protect (mV)", "mv"),
     (0x27, "Cell UV release (mV)", "mv"),
-    (0x28, "Chg OC protect (A)", "chg_i"),
-    (0x29, "Dsg OC protect (A)", "dsg_i"),
+    (0x28, "Chg OC protect (10mA)", "chg_i"),
+    (0x29, "Dsg OC protect (10mA)", "dsg_i"),
     (0x2A, "Balance start (mV)", "mv"),
     (0x2B, "Balance delta (mV)", "mv"),
     (0x2C, "Shunt resistor (0.1mOhm)", "raw"),
@@ -301,12 +301,16 @@ def format_reg_value(raw_bytes: bytes, value_type: str) -> str:
         return raw_bytes.hex(" ").upper()
     u16 = struct.unpack(">H", raw_bytes[:2])[0]
     s16 = struct.unpack(">h", raw_bytes[:2])[0]
-    if value_type in ("cap", "pack_v", "chg_i"):
-        return f"{u16 / 100.0:.2f} ({u16})"
+    if value_type == "cap":
+        return f"{u16} ({u16 / 100.0:.2f} Ah)"
+    if value_type == "pack_v":
+        return f"{u16} ({u16 / 100.0:.2f} V)"
+    if value_type == "chg_i":
+        return f"{u16} ({u16 / 100.0:.2f} A)"
     if value_type == "dsg_i":
-        return f"{abs(s16) / 100.0:.2f} ({s16} / 0x{u16:04X})"
+        return f"{s16} ({abs(s16) / 100.0:.2f} A)"
     if value_type == "temp":
-        return f"{(u16 - 2731) / 10.0:.1f} ({u16})"
+        return f"{u16} ({(u16 - 2731) / 10.0:.1f} C)"
     if value_type == "hex":
         return f"0x{u16:04X}"
     if value_type == "func_cfg":
@@ -330,9 +334,9 @@ def format_reg_value(raw_bytes: bytes, value_type: str) -> str:
         ov_dly = HCOVP_DELAY_S.get((hi >> 4) & 0x03, (hi >> 4) & 0x03)
         return f"0x{u16:04X} (HUV_dly={uv_dly}s, HOV_dly={ov_dly}s, SC_rel={lo}s)"
     if value_type == "date":
-        return f"{((u16 >> 9) & 0x7F) + 2000}-{(u16 >> 5) & 0x0F:02d}-{u16 & 0x1F:02d} (0x{u16:04X})"
+        return f"0x{u16:04X} ({((u16 >> 9) & 0x7F) + 2000}-{(u16 >> 5) & 0x0F:02d}-{u16 & 0x1F:02d})"
     if value_type == "delay_pair":
-        return f"{(u16 >> 8) & 0xFF}s / {u16 & 0xFF}s (0x{u16:04X})"
+        return f"0x{u16:04X} ({(u16 >> 8) & 0xFF}s / {u16 & 0xFF}s)"
     return f"{u16}"
 
 

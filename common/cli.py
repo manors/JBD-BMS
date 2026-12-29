@@ -182,8 +182,9 @@ def main() -> None:
                 with factory_mode(conn, save_flag=save_flag, wakeup=wk, callback_id=cb_id):
                     for reg_str, val_str in args.write_reg:
                         reg, val = int(reg_str, 0), int(val_str, 0)
-                        r = send_and_recv(conn, make_cmd(0x5A, reg, struct.pack(">H", val), cb_id), callback_id=cb_id)
-                        print(f"Write reg 0x{reg:02X} = 0x{val:04X} ({val}) -> {format_status(r)}")
+                        raw = val & 0xFFFF
+                        r = send_and_recv(conn, make_cmd(0x5A, reg, struct.pack(">H", raw), cb_id), callback_id=cb_id)
+                        print(f"Write reg 0x{reg:02X} = 0x{raw:04X} ({val}) -> {format_status(r)}")
                         if r and r[1] == 0x00:
                             save_flag[0] = True
 
